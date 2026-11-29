@@ -91,6 +91,7 @@ export interface CanvasFocusStructure {
     readonly id: string;
     readonly role: string;
     readonly senderThreadId?: ThreadId | undefined;
+    readonly linkedSender?: ScopedThreadRef | undefined;
   }>;
   readonly visibleTurnItems: ReadonlyArray<{ readonly item: ThreadStructureTurnItem }>;
 }
@@ -142,6 +143,7 @@ export interface CanvasGraph {
    * question below it, or work below a root that has itself settled.
    */
   readonly rosterNodes: ReadonlyMap<string, CanvasNode>;
+  readonly inspectorNodes: ReadonlyMap<string, CanvasNode>;
   /** Recorded messages between the focused root and its children. */
   readonly messages: ReadonlyArray<CanvasMessage>;
   /** The root the canvas centres on: the requested one when it is in play, else the latest. */
@@ -532,7 +534,7 @@ function foldEarlierWork(nodes: Map<string, CanvasNode>, rootKey: string, cutoff
 
 const T3_THREAD_SEND = "t3_thread_send";
 
-function sentThreadId(input: unknown): string | null {
+function sentThreadKey(input: unknown, localEnvironment: EnvironmentId): string | null {
   if (typeof input !== "object" || input === null) return null;
   const record = input as Readonly<Record<string, unknown>>;
   // Historical Cursor items keep the MCP args envelope.
@@ -540,38 +542,45 @@ function sentThreadId(input: unknown): string | null {
     typeof record.toolName === "string" && typeof record.args === "object" && record.args !== null
       ? (record.args as Readonly<Record<string, unknown>>)
       : record;
-  return typeof args.threadId === "string" ? args.threadId : null;
+  if (typeof args.threadId !== "string") return null;
+  const environment = args.environmentId ?? localEnvironment;
+  return typeof environment === "string" ? `${environment}\u0000${args.threadId}` : null;
 }
 
 /** Messages the focused root's projection records between it and one of its children. */
 function deriveCanvasMessages(
   focus: CanvasFocusStructure,
   nodes: ReadonlyMap<string, CanvasNode>,
-  rootKey: string,
+  root: CanvasNode,
 ): ReadonlyArray<CanvasMessage> {
+  const rootKey = root.key;
   const stubKey = `earlier\u0000${rootKey}`;
   const childByThread = new Map<string, string>();
   for (const node of nodes.values()) {
     if (node.threadRef === null) continue;
     if (node.parentKey !== rootKey && node.parentKey !== stubKey) continue;
-    childByThread.set(node.threadRef.threadId, node.key);
+    childByThread.set(threadKey(node.threadRef), node.key);
   }
   if (childByThread.size === 0) return [];
   const messages: CanvasMessage[] = [];
   for (const message of focus.messages) {
-    if (message.role !== "user" || message.senderThreadId === undefined) continue;
-    const child = childByThread.get(message.senderThreadId);
+    if (message.role !== "user") continue;
+    const sender =
+      message.linkedSender ??
+      (message.senderThreadId === undefined
+        ? null
+        : { environmentId: root.environmentId, threadId: message.senderThreadId });
+    if (sender === null) continue;
+    const child = childByThread.get(threadKey(sender));
     if (child !== undefined) {
       messages.push({ id: `report:${message.id}`, type: "report", from: child, to: rootKey });
     }
   }
   for (const { item } of focus.visibleTurnItems) {
     if (item.type !== "dynamic_tool") continue;
-    if (item.status === "failed" || item.status === "cancelled" || item.status === "interrupted") {
-      continue;
-    }
+    if (item.status !== "completed") continue;
     if (resolveT3McpToolId(item.toolName) !== T3_THREAD_SEND) continue;
-    const target = sentThreadId(item.input);
+    const target = sentThreadKey(item.input, root.environmentId);
     const child = target === null ? undefined : childByThread.get(target);
     if (child !== undefined) {
       messages.push({ id: `send:${item.id}`, type: "send", from: rootKey, to: child });
@@ -700,10 +709,19 @@ export function buildCanvasGraph(input: {
     )
     .map(({ shell }) => shellKey(shell));
 
-  const messages =
-    focusKey !== null && focus !== null ? deriveCanvasMessages(focus, reachable, focusKey) : [];
+  const root = focusKey === null ? undefined : reachable.get(focusKey);
+  const messages = root && focus !== null ? deriveCanvasMessages(focus, reachable, root) : [];
 
-  return { nodes: reachable, children, roots, roster, rosterNodes, messages, focusKey };
+  return {
+    nodes: reachable,
+    inspectorNodes: nodes,
+    children,
+    roots,
+    roster,
+    rosterNodes,
+    messages,
+    focusKey,
+  };
 }
 
 /**

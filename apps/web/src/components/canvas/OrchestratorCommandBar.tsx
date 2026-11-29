@@ -3,6 +3,7 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -48,7 +49,10 @@ import { usePaginatedBranches } from "~/state/queries";
 import { useEnvironmentScope } from "~/state/session";
 import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
-import { useWorktreeBaseBranch } from "~/worktreeRepositoryChoiceStore";
+import {
+  useRememberedWorktreeRepositories,
+  useWorktreeBaseBranch,
+} from "~/worktreeRepositoryChoiceStore";
 
 import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
 import { ComposerSurface } from "../chat/ComposerSurface";
@@ -171,11 +175,13 @@ export function OrchestratorCommandBar({
   orchestrator,
   onVoiceChange,
   onLaunched,
+  onReviewApproval,
 }: {
   readonly project: EnvironmentProject;
   readonly orchestrator: CommandBarOrchestrator | null;
   /** The live dictation state, so the canvas can draw it on the orchestrator it is meant for. */
   readonly onVoiceChange: (voice: CommandBarVoice | null) => void;
+  readonly onReviewApproval: () => void;
   readonly onLaunched: (ref: ScopedThreadRef) => void;
 }) {
   const gt = useGT();
@@ -262,12 +268,18 @@ export function OrchestratorCommandBar({
     query: "",
   });
   const repositoryChoices = useWorktreeRepositoryChoices(launching ? project : null);
+  const remembered = useRememberedWorktreeRepositories(launching ? project : null);
+  const repositories = resolveWorktreeRepositorySelection({
+    choices: repositoryChoices.choices,
+    chosen: remembered,
+  }).strategyRepositories;
   const plainProjectBaseBranch = useWorktreeBaseBranch(launching ? project : null);
   const workspace = launching
     ? resolveLaunchWorkspace({
         requestedEnvMode,
         isScratchProject: isScratchProject(project, serverConfig?.scratchWorkspaceRoot),
-        isGitRepo: branchRefs.data?.isRepo ?? (branchRefs.error !== null ? false : null),
+        isGitRepo: branchRefs.data?.isRepo ?? null,
+        refsFailed: branchRefs.error !== null,
         tracksGitRepositories: repositoryChoices.tracksGitRepositories,
         defaultBaseBranch: resolveDefaultWorktreeBaseBranch(branchRefs.refs),
         plainProjectBaseBranch,
@@ -311,8 +323,14 @@ export function OrchestratorCommandBar({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the canvas's dictation feedback when the bar unmounts mid-recording
   useEffect(() => () => reportVoice(null), []);
 
+  const needsApproval =
+    target.kind === "orchestrator" && orchestrator?.hasPendingApprovals === true;
   const submit = async (draft: string) => {
     const body = draft.trim();
+    if (needsApproval) {
+      onReviewApproval();
+      return;
+    }
     if (body.length === 0 || locked) return;
     const sentKey = target.key;
     const message = {
@@ -387,6 +405,7 @@ export function OrchestratorCommandBar({
                   prepareWorktree: {
                     projectCwd: project.workspaceRoot,
                     baseBranch: worktree.baseBranch,
+                    ...(repositories ? { repositories } : {}),
                     ...(worktree.startFromOrigin ? { startFromOrigin: true } : {}),
                   },
                   runSetupScript: true,
@@ -427,7 +446,7 @@ export function OrchestratorCommandBar({
         ? gt("New {provider} agent", { provider: chosenProvider.displayName })
         : gt("New agent");
   const deliveryLabel =
-    dispatch === null
+    dispatch === null || needsApproval
       ? null
       : dispatch.delivery === "queue"
         ? gt("will queue")
@@ -552,11 +571,16 @@ export function OrchestratorCommandBar({
                     ? workspaceLabel(workspace, gt)
                     : null}
               </span>
+              {needsApproval && (
+                <Button variant="outline" size="compact" onClick={onReviewApproval} type="button">
+                  {gt("Needs approval")}
+                </Button>
+              )}
               <TextFieldSpeechControls speech={speech} disabled={locked} />
               <button
                 type="submit"
                 className="flex size-8 items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:shadow-message-action/24 enabled:inset-shadow-control-highlight hover:scale-105 hover:bg-message-action-hover active:shadow-none active:inset-shadow-control-pressed disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none"
-                disabled={submitDisabled}
+                disabled={submitDisabled || needsApproval}
                 aria-label={sending ? gt("Sending request") : gt("Send request")}
               >
                 {sending ? (

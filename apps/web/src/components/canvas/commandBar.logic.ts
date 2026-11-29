@@ -159,6 +159,7 @@ export function resolveLaunchWorkspace(input: {
   readonly isScratchProject: boolean;
   /** Null while the project's refs load. */
   readonly isGitRepo: boolean | null;
+  readonly refsFailed: boolean;
   readonly tracksGitRepositories: boolean;
   /** The branch the composer's branch picker defaults a new worktree to. */
   readonly defaultBaseBranch: string | null;
@@ -167,6 +168,7 @@ export function resolveLaunchWorkspace(input: {
 }): LaunchWorkspace {
   if (input.requestedEnvMode === null) return { kind: "pending" };
   if (input.requestedEnvMode === "local" || input.isScratchProject) return { kind: "local" };
+  if (input.refsFailed) return { kind: "missing-base" };
   if (input.isGitRepo === null) return { kind: "pending" };
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: input.requestedEnvMode,

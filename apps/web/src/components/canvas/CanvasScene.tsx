@@ -423,10 +423,7 @@ function AgentNode({
           />
         ) : null}
         {active ? (
-          <span
-            aria-hidden
-            className="absolute top-0 right-0 size-2 rounded-full bg-info motion-safe:animate-status-pulse"
-          />
+          <span aria-hidden className="absolute top-0 right-0 size-2 rounded-full bg-info" />
         ) : needsUser ? (
           <span aria-hidden className="absolute top-0 right-0 size-2 rounded-full bg-warning" />
         ) : null}

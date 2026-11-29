@@ -13,25 +13,24 @@ Every light on the canvas is a real event. A pulse travels out when an agent han
 message to a child, and back when the child's result returns. A working agent ripples when it
 produces output and holds still when it does not. Nothing moves while your agents are idle.
 
-Each parent keeps its live agents and its eight most recently finished ones. Earlier work stays in
-the thread.
+Finished agents from before the current request fold into **Earlier work**. Expand it to see their results.
 
 ## Talk to the orchestrator
 
 Type in the bar at the bottom, or dictate with the microphone, then send. Dictation fills the bar
 and waits for you to send it, as it does [everywhere else](./voice-input.md). While you record,
-the ring around the orchestrator follows your voice.
+the orchestrator shows the live transcript when it is the recipient. Switching recipients restores that recipient’s draft.
 
 The menu in the bar chooses where the request goes: the orchestrator, or a new agent on the
 project's default model or on a provider you pick. A new agent becomes the orchestrator.
 
-To make another thread the orchestrator, double-click it, or pick it under **Agents**.
+To make another thread the orchestrator, double-click it, or pick it under **Threads**.
 
 ## Inspect an agent
 
 Select an agent to see its task, model, and result, its recent messages and tool calls, and the
-files it changed. **Open thread** shows the full conversation, which is also where you answer an
-agent that needs approval or input.
+files it changed. Select **Needs approval** to review the request before sending more instructions.
+You can approve, decline, or stop work from the inspector. Open the thread to answer a question or read the full conversation.
 
 ## Move around
 
