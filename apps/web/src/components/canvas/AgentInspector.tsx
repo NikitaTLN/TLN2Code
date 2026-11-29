@@ -107,7 +107,7 @@ export interface CanvasNowLine {
  * What a node is doing right now, in one line. `nowMs` should move at most once a minute, so a
  * working node's elapsed time never ticks faster than that.
  */
-export function deriveCanvasNowLine(input: {
+function deriveCanvasNowLine(input: {
   readonly node: Pick<
     CanvasNode,
     "state" | "progress" | "result" | "error" | "startedAt" | "completedAt"

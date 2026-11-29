@@ -567,6 +567,29 @@ describe("diffCanvasSignals", () => {
       { type: "report", from: keyOf("child"), to: keyOf("lead") },
       { type: "send", from: keyOf("lead"), to: keyOf("child") },
     ]);
+    const withSend = (status: string, environmentId?: string) =>
+      graphOf(
+        [lead, child],
+        keyOf("lead"),
+        structure({
+          visibleTurnItems: [
+            {
+              item: {
+                ...sendItem,
+                status,
+                input: { threadId: "child", environmentId },
+              } as OrchestrationV2TurnItem,
+            },
+          ],
+        }),
+      );
+    const running = withSend("running");
+    expect(diffCanvasSignals(before, running)).toEqual([]);
+    expect(diffCanvasSignals(running, withSend("failed"))).toEqual([]);
+    expect(diffCanvasSignals(running, withSend("completed", "elsewhere"))).toEqual([]);
+    expect(diffCanvasSignals(running, withSend("completed"))).toEqual([
+      { type: "send", from: keyOf("lead"), to: keyOf("child") },
+    ]);
     expect(diffCanvasSignals(after, after)).toEqual([]);
   });
 

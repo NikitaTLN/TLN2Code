@@ -22,6 +22,7 @@ import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { deriveProviderEntriesByEnvironment } from "~/providerInstances";
 import {
   useAllEnvironmentShellsBootstrapped,
+  useAllEnvironmentProjectSnapshotsReady,
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
@@ -145,6 +146,8 @@ function CanvasVoiceProvider({
 
 export function OrchestrationCanvasPage() {
   const search = useSearch({ from: "/_chat/canvas" });
+  const navigate = useNavigate();
+  const gt = useGT();
   const shells = useQuietThreadShells();
   const bootstrapped = useAllEnvironmentShellsBootstrapped();
   const projects = sortScopedProjectsForSidebar(
@@ -152,10 +155,40 @@ export function OrchestrationCanvasPage() {
     shells,
     "updated_at",
   );
-  const project =
-    projects.find(
-      (candidate) => candidate.environmentId === search.env && candidate.id === search.project,
-    ) ?? selectDefaultCanvasProject(projects, shells);
+  const projectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
+  const explicitProject = projects.find(
+    (candidate) => candidate.environmentId === search.env && candidate.id === search.project,
+  );
+  if (search.project && search.env && !explicitProject) {
+    return (
+      <SidebarInset className="flex h-dvh items-center justify-center gap-3">
+        <p role="status">{projectSnapshotsReady ? gt("Unavailable") : gt("Loading…")}</p>
+        {projects.length > 0 && (
+          <Menu>
+            <MenuTrigger render={<Button variant="outline" />}>
+              {gt("Select a project")}
+            </MenuTrigger>
+            <MenuPopup>
+              {projects.map((entry) => (
+                <MenuItem
+                  key={`${entry.environmentId}\u0000${entry.id}`}
+                  onClick={() =>
+                    void navigate({
+                      to: "/canvas",
+                      search: { env: entry.environmentId, project: entry.id },
+                    })
+                  }
+                >
+                  {entry.title}
+                </MenuItem>
+              ))}
+            </MenuPopup>
+          </Menu>
+        )}
+      </SidebarInset>
+    );
+  }
+  const project = explicitProject ?? selectDefaultCanvasProject(projects, shells);
 
   if (project === null) {
     // A pending environment cannot prove the workspace is empty.
@@ -268,7 +301,7 @@ function CanvasWorkspace({
     playCanvasSignals(world, diffCanvasSignals(before.graph, graph), visibleKey);
   }, [worldRef, lastSnapshot, graph, layout, view]);
 
-  const selected = selectedKey === null ? null : (graph.nodes.get(selectedKey) ?? null);
+  const selected = selectedKey === null ? null : (graph.inspectorNodes.get(selectedKey) ?? null);
   const inspectorOpen = selected !== null;
   const { bounds, focusBounds } = layout;
   const framed = useRef<{ readonly focus: string | null; readonly inspector: boolean } | null>(
@@ -277,7 +310,8 @@ function CanvasWorkspace({
   const frameScene = useEffectEvent(
     (target: CanvasFrame, key: string | null, inspector: boolean) => {
       const first = framed.current === null;
-      const refocused = first || framed.current?.focus !== key;
+      const refocused =
+        first || framed.current?.focus !== key || framed.current?.inspector !== inspector;
       framed.current = { focus: key, inspector };
       frame(target, { force: refocused, glide: !first });
     },
@@ -508,6 +542,7 @@ function CanvasWorkspace({
                     }
                   : null
               }
+              onReviewApproval={() => setSelectedKey(focusKey)}
               onVoiceChange={onVoiceChange}
               onLaunched={(ref) => focusOn(threadKey(ref))}
             />
