@@ -101,7 +101,7 @@ describe("resolveLaunchWorkspace", () => {
     ],
     ["local mode", { requestedEnvMode: "local" }, { kind: "local" }],
     ["the project default still loading", { requestedEnvMode: null }, { kind: "pending" }],
-    ["refs lookup failed", { isGitRepo: null, refsFailed: true }, { kind: "missing-base" }],
+    ["refs lookup failed", { isGitRepo: null, refsFailed: true }, { kind: "refs-error" }],
     ["refs still loading", { isGitRepo: null }, { kind: "pending" }],
     ["a repository without a base branch", { defaultBaseBranch: null }, { kind: "missing-base" }],
     ["a folder that is not a repository", { isGitRepo: false }, { kind: "local" }],

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react";
@@ -22,13 +22,13 @@ import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { deriveProviderEntriesByEnvironment } from "~/providerInstances";
 import {
   useAllEnvironmentShellsBootstrapped,
-  useAllEnvironmentProjectSnapshotsReady,
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
   useQuietThreadShells,
 } from "~/state/entities";
 import { useEnvironmentIdentities } from "~/state/environments";
+import { useEnvironmentShellHasSnapshot } from "~/state/shell";
 import { environmentPresentations } from "~/state/presentation";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
@@ -155,7 +155,9 @@ export function OrchestrationCanvasPage() {
     shells,
     "updated_at",
   );
-  const projectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
+  const projectSnapshotReady = useEnvironmentShellHasSnapshot(
+    search.env ? EnvironmentId.make(search.env) : null,
+  );
   const explicitProject = projects.find(
     (candidate) => candidate.environmentId === search.env && candidate.id === search.project,
   );
@@ -163,7 +165,7 @@ export function OrchestrationCanvasPage() {
     return (
       <SidebarInset className="h-dvh">
         <div className="flex flex-1 flex-col items-center justify-center gap-3">
-          <p role="status">{projectSnapshotsReady ? gt("Unavailable") : gt("Loading…")}</p>
+          <p role="status">{projectSnapshotReady ? gt("Unavailable") : gt("Loading…")}</p>
           {projects.length > 0 && (
             <Menu>
               <MenuTrigger render={<Button variant="outline" />}>
@@ -237,6 +239,7 @@ function CanvasWorkspace({
   const graph = buildCanvasGraph({
     shells,
     project: projectRef,
+    selectedKey,
     focusKey: requestedKey,
     focus:
       projection === null
