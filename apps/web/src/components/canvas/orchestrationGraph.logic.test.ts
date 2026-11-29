@@ -217,6 +217,33 @@ describe("buildCanvasGraph", () => {
       ],
       project,
     );
+    const sent = keyOf("remote-task", remoteEnvironment);
+    const remoteThread = {
+      environmentId: remoteEnvironment,
+      threadId: ThreadId.make("remote-task"),
+    };
+    const remoteMessages = graphOf(
+      shells,
+      keyOf("lead"),
+      structure({
+        messages: [{ id: "report", role: "user", linkedSender: remoteThread }],
+        visibleTurnItems: [
+          {
+            item: {
+              id: "send",
+              type: "dynamic_tool",
+              status: "completed",
+              toolName: "mcp__t3-code__t3_thread_send",
+              input: remoteThread,
+            } as unknown as OrchestrationV2TurnItem,
+          },
+        ],
+      }),
+    );
+    expect(remoteMessages.messages).toMatchObject([
+      { type: "report", from: sent, to: keyOf("lead") },
+      { type: "send", from: keyOf("lead"), to: sent },
+    ]);
     const graph = graphOf(shells);
 
     expect(shells.map((thread) => thread.id)).toEqual(["lead", "remote-task", "onward-task"]);
@@ -567,7 +594,7 @@ describe("diffCanvasSignals", () => {
       { type: "report", from: keyOf("child"), to: keyOf("lead") },
       { type: "send", from: keyOf("lead"), to: keyOf("child") },
     ]);
-    const withSend = (status: string, environmentId?: string) =>
+    const withSend = (status: string, environmentId?: string, output?: unknown) =>
       graphOf(
         [lead, child],
         keyOf("lead"),
@@ -577,6 +604,7 @@ describe("diffCanvasSignals", () => {
               item: {
                 ...sendItem,
                 status,
+                output,
                 input: { threadId: "child", environmentId },
               } as OrchestrationV2TurnItem,
             },
@@ -586,6 +614,9 @@ describe("diffCanvasSignals", () => {
     const running = withSend("running");
     expect(diffCanvasSignals(before, running)).toEqual([]);
     expect(diffCanvasSignals(running, withSend("failed"))).toEqual([]);
+    expect(diffCanvasSignals(running, withSend("completed", undefined, { isError: true }))).toEqual(
+      [],
+    );
     expect(diffCanvasSignals(running, withSend("completed", "elsewhere"))).toEqual([]);
     expect(diffCanvasSignals(running, withSend("completed"))).toEqual([
       { type: "send", from: keyOf("lead"), to: keyOf("child") },

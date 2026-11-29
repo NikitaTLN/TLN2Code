@@ -150,6 +150,7 @@ export type LaunchWorkspace =
   | { readonly kind: "local" }
   | { readonly kind: "worktree"; readonly baseBranch: string; readonly startFromOrigin: boolean }
   | { readonly kind: "pending" }
+  | { readonly kind: "refs-error" }
   | { readonly kind: "missing-base" };
 
 /** Where a new agent runs, decided the way the composer decides it for a fresh draft. */
@@ -168,7 +169,7 @@ export function resolveLaunchWorkspace(input: {
 }): LaunchWorkspace {
   if (input.requestedEnvMode === null) return { kind: "pending" };
   if (input.requestedEnvMode === "local" || input.isScratchProject) return { kind: "local" };
-  if (input.refsFailed) return { kind: "missing-base" };
+  if (input.refsFailed) return { kind: "refs-error" };
   if (input.isGitRepo === null) return { kind: "pending" };
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: input.requestedEnvMode,

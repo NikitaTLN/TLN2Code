@@ -159,6 +159,8 @@ function workspaceLabel(workspace: LaunchWorkspace, gt: ReturnType<typeof useGT>
       return gt("Local");
     case "worktree":
       return gt("New worktree from {branch}", { branch: workspace.baseBranch });
+    case "refs-error":
+      return gt("Unavailable");
     case "pending":
       return gt("Checking the workspace…");
     case "missing-base":
@@ -291,7 +293,10 @@ export function OrchestratorCommandBar({
       })
     : null;
   const launchBlocked =
-    workspace !== null && (workspace.kind === "pending" || workspace.kind === "missing-base");
+    workspace !== null &&
+    (workspace.kind === "pending" ||
+      workspace.kind === "missing-base" ||
+      workspace.kind === "refs-error");
 
   const speechOwnerKey = commandSpeechOwnerKey(environmentId, project.id, target.key);
   const speech = useTextFieldSpeech({
@@ -554,7 +559,7 @@ export function OrchestratorCommandBar({
               </Menu>
               <span
                 className={
-                  workspace?.kind === "missing-base"
+                  workspace?.kind === "missing-base" || workspace?.kind === "refs-error"
                     ? "min-w-0 flex-1 truncate text-xs text-destructive"
                     : "min-w-0 flex-1 truncate text-xs text-muted-foreground"
                 }
@@ -568,7 +573,9 @@ export function OrchestratorCommandBar({
                         delivery: deliveryLabel,
                       })
                   : workspace !== null
-                    ? workspaceLabel(workspace, gt)
+                    ? workspace.kind === "refs-error"
+                      ? (thrownErrorMessage(branchRefs.error, m) ?? workspaceLabel(workspace, gt))
+                      : workspaceLabel(workspace, gt)
                     : null}
               </span>
               {needsApproval && (

@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
 export type CanvasAgentState =
@@ -580,6 +581,7 @@ function deriveCanvasMessages(
     if (item.type !== "dynamic_tool") continue;
     if (item.status !== "completed") continue;
     if (resolveT3McpToolId(item.toolName) !== T3_THREAD_SEND) continue;
+    if (compactDynamicToolOutput(item.output)?.isError) continue;
     const target = sentThreadKey(item.input, root.environmentId);
     const child = target === null ? undefined : childByThread.get(target);
     if (child !== undefined) {
@@ -629,6 +631,7 @@ function rosterNode(root: CanvasNode, hierarchy: ReadonlyMap<string, CanvasNode>
 export function buildCanvasGraph(input: {
   readonly shells: ReadonlyArray<CanvasThreadShell>;
   readonly project: ScopedProjectRef;
+  readonly selectedKey?: string | null;
   readonly focusKey: string | null;
   /** The focused root's loaded structure, or null until it loads. */
   readonly focus: CanvasFocusStructure | null;
@@ -645,7 +648,16 @@ export function buildCanvasGraph(input: {
     collectHierarchy(index, shell, hierarchy);
     const summary = rosterNode(root, hierarchy);
     const live = isLiveCanvasState(summary.state);
-    if (shell.settledOverride === "settled" && !live && root.key !== input.focusKey) continue;
+    if (shell.settledOverride === "settled" && !live && root.key !== input.focusKey) {
+      const selected =
+        input.selectedKey === root.key
+          ? root
+          : input.selectedKey
+            ? hierarchy.get(input.selectedKey)
+            : undefined;
+      if (selected) nodes.set(selected.key, selected);
+      continue;
+    }
     inPlay.push({ shell, live });
     rosterNodes.set(root.key, summary);
     nodes.set(root.key, root);
