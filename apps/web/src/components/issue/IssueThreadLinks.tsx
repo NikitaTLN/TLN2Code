@@ -32,6 +32,7 @@ import { readableFailure } from "../pullRequest/pullRequestDetail.logic";
 import { ThreadLinkPicker } from "../ThreadLinkPicker";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { MenuItem } from "../ui/menu";
 import { toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -44,11 +45,16 @@ export function IssueThreadLinks({
   reference,
   issue,
   threadRef,
+  display,
+  onPickerOpenChange,
 }: {
   environmentId: EnvironmentId;
   reference: IssueRef & { readonly host: string };
   issue: Pick<IssueDetail, "url" | "displayKey" | "title">;
   threadRef: ScopedThreadRef | null;
+  /** The linked-thread count, the menu item that links or unlinks, or the thread picker. */
+  display: "count" | "menu-item" | "picker";
+  onPickerOpenChange?: (open: boolean) => void;
 }) {
   const gt = useGT();
   const thread = useThreadShell(threadRef?.environmentId === environmentId ? threadRef : null);
@@ -67,14 +73,13 @@ export function IssueThreadLinks({
     key: reference.key,
   };
   const relationsAtom = issueEnvironment.linkedThreads({ environmentId, input: key });
-  const relations = useEnvironmentQuery(listsThreads ? relationsAtom : null);
+  const relations = useEnvironmentQuery(listsThreads && display === "count" ? relationsAtom : null);
   // Retain the last count while refresh temporarily clears query data.
   const [lastRelations, setLastRelations] = useState(relations.data);
   if (relations.data !== null && relations.data !== lastRelations) {
     setLastRelations(relations.data);
   }
   const [pending, setPending] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
 
   const linkedHere = (thread?.issues ?? []).some((existing) => threadIssueKeysEqual(existing, key));
   const changeLink = async (threadId: ThreadId, remove: boolean) => {
@@ -107,7 +112,7 @@ export function IssueThreadLinks({
       return;
     }
     if (listsThreads) appAtomRegistry.refresh(relationsAtom);
-    setPickerOpen(false);
+    onPickerOpenChange?.(false);
   };
 
   const linkedThreads = visibleLinkedThreads(
@@ -128,7 +133,8 @@ export function IssueThreadLinks({
   const relationsKnown = (relations.data ?? lastRelations) !== null;
   return (
     <>
-      {linkedThreads.length > 0 || (!relationsKnown && relations.error !== null) ? (
+      {display === "count" &&
+      (linkedThreads.length > 0 || (!relationsKnown && relations.error !== null)) ? (
         <SharedTooltipTrigger
           render={
             <Button
@@ -151,40 +157,28 @@ export function IssueThreadLinks({
           label={gt("{label}. Search in the command palette.", { label: linkedThreadsLabel })}
         />
       ) : null}
-      {canOperate ? (
-        <SharedTooltipTrigger
-          render={
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={linkedHere ? gt("Unlink from thread") : gt("Link to thread")}
-              aria-pressed={thread === null ? undefined : linkedHere}
-              disabled={pending}
-              onClick={() => {
-                if (thread === null) setPickerOpen(true);
-                else void changeLink(thread.id, linkedHere);
-              }}
-            />
-          }
-          label={
-            linkedHere ? (
-              <T>Unlink from this thread</T>
-            ) : thread === null ? (
-              gt("Link to thread")
-            ) : (
-              <T>Link to this thread</T>
-            )
-          }
+      {display === "menu-item" && canOperate ? (
+        <MenuItem
+          disabled={pending}
+          onClick={() => {
+            if (thread === null) onPickerOpenChange?.(true);
+            else void changeLink(thread.id, linkedHere);
+          }}
         >
           {linkedHere ? (
             <Link2OffIcon aria-hidden className="size-3.5" />
           ) : (
             <Link2Icon aria-hidden className="size-3.5" />
           )}
-        </SharedTooltipTrigger>
+          {linkedHere
+            ? gt("Unlink from this thread")
+            : thread === null
+              ? gt("Link to thread")
+              : gt("Link to this thread")}
+        </MenuItem>
       ) : null}
-      {pickerOpen ? (
-        <Dialog open onOpenChange={setPickerOpen}>
+      {display === "picker" ? (
+        <Dialog open onOpenChange={onPickerOpenChange}>
           <DialogPopup className="max-w-md" showCloseButton={false}>
             <DialogTitle className="sr-only">
               <T>Link issue to a thread</T>

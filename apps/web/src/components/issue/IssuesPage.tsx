@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/issue-list";
 import { issueTrackerDetailText } from "@t3tools/client-runtime/state/issue-trackers";
 import { issueEntryKey } from "@t3tools/client-runtime/state/issues";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type {
   EnvironmentId,
   IssueInvolvement,
@@ -18,9 +19,11 @@ import type {
   IssueListInput,
   IssueListSort,
   IssueListState,
+  IssueRef,
   IssueTrackerKind,
   IssueTrackerSummary,
   ProjectId,
+  PullRequestRef,
 } from "@t3tools/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -36,9 +39,8 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { Fragment, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { IssueDetailPanel } from "~/components/issue/IssueDetailPanel";
 import { IssueRow, type IssueRowTarget } from "~/components/issue/IssueRow";
 import {
@@ -51,7 +53,11 @@ import { PullRequestDetailPanel } from "~/components/pullRequest/PullRequestDeta
 import { PullRequestMarkdownPanelContext } from "~/components/pullRequest/PullRequestMarkdown";
 import { PullRequestListGhost } from "~/components/pullRequest/PullRequestGhosts";
 import {
-  PullRequestFilterOptionIcon,
+  ListFailureBanner,
+  ListGroupHeader,
+  ListLoadMoreFooter,
+} from "~/components/pullRequest/PullRequestListGroups";
+import {
   pullRequestProjectKey,
   PullRequestSearchInput,
   type PullRequestFilterOption,
@@ -65,10 +71,13 @@ import { SavedViewsMenu } from "~/components/SavedViewsMenu";
 import { PullRequestCompactFilterMenu } from "../pullRequest/PullRequestCompactFilterMenu";
 import { PullRequestsUnavailableState } from "~/components/pullRequest/PullRequestsUnavailableState";
 import { RightPanelTabs, type RightPanelTabsHandle } from "~/components/RightPanelTabs";
-import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "~/components/WorkspaceBreadcrumb";
-import { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
-import { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
-import { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
+import {
+  copyChangeRequestLink,
+  getListPageShortcutContext,
+  useListPagePanelChrome,
+  useListPageShortcuts,
+} from "~/components/ListPagePanelChrome";
+import { WorkspaceListColumn } from "~/components/WorkspaceListColumn";
 import { Button } from "~/components/ui/button";
 import {
   Empty,
@@ -78,13 +87,12 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "~/components/ui/empty";
-import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "~/components/ui/menu";
 import { SidebarInset } from "~/components/ui/sidebar";
-import { isCommandPaletteOpen } from "~/commandPaletteBus";
-import { isElectron } from "~/env";
+import { toastManager } from "~/components/ui/toast";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
-import { isTerminalFocused } from "~/lib/terminalFocus";
+import { useOpenPanelPullRequestUrl } from "~/hooks/useOpenPanelPullRequestUrl";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
 import {
   ISSUES_PANEL_REF,
@@ -100,7 +108,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { useProjects } from "~/state/entities";
 import { useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
-import { useDebouncedValue } from "~/state/queries";
+import { useEnvironmentQuery } from "~/state/query";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 
 export interface IssuesSearch extends IssueListPreferences {
@@ -114,13 +122,13 @@ export interface IssuesSearch extends IssueListPreferences {
 }
 
 const STATE_TABS = [
+  { value: "all", label: msg("All", { $context: "issue filter" }), Icon: LayersIcon },
   { value: "open", label: msg("Open", { $context: "issue state" }), Icon: IssueGlyph.issue },
   { value: "closed", label: msg("Closed", { $context: "issue state" }), Icon: CircleCheckIcon },
-  { value: "all", label: msg("All", { $context: "issue filter" }), Icon: LayersIcon },
 ] as const satisfies ReadonlyArray<PullRequestFilterOption<IssueListState>>;
 
 const INVOLVEMENT_TABS = [
-  { value: "all", label: msg("Everyone", { $context: "issue filter" }), Icon: UsersIcon },
+  { value: "all", label: msg("All", { $context: "issue filter" }), Icon: UsersIcon },
   { value: "assigned", label: msg("Assigned to me"), Icon: UserCheckIcon },
   { value: "authored", label: msg("Opened by me"), Icon: PenLineIcon },
   { value: "mentioned", label: msg("Mentioning me"), Icon: AtSignIcon },
@@ -136,20 +144,66 @@ const SORT_OPTIONS = [
 ] as const satisfies ReadonlyArray<PullRequestFilterOption<IssueListSort>>;
 
 const PAGE_SIZE = 50;
+const SEARCH_DEBOUNCE_MS = 300;
+const INTENT_DELAY_MS = 150;
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const EMPTY_RECORD = {} as const;
 const EMPTY_MAP = new Map<string, string>();
 
-function getShortcutContext() {
+/** In the panel's key order, so a prefetch warms the very detail atom the panel then reads. */
+function issueDetailReference(target: {
+  readonly projectId: string;
+  readonly tracker: string;
+  readonly host?: string | undefined;
+  readonly scope: string;
+  readonly key: string;
+}): IssueRef {
   return {
-    terminalFocus: isTerminalFocused(),
-    terminalOpen: false,
-    previewFocus: false,
-    previewOpen: false,
-    modelPickerOpen: false,
-    isWeb: !isElectron,
-    isDesktop: isElectron,
+    projectId: target.projectId as ProjectId,
+    tracker: target.tracker as IssueTrackerKind,
+    ...(target.host ? { host: target.host.toLowerCase() } : {}),
+    scope: target.scope,
+    key: target.key,
   };
+}
+
+/** Reads the detail a row's panel will ask for once the pointer or focus rests on the row. */
+function useIssueIntentPrefetch(isListed: (target: IssueRowTarget) => boolean) {
+  const [target, setTarget] = useState<IssueRowTarget | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // A removed row fires no leave event.
+  const listed = target !== null && isListed(target);
+  if (target !== null && !listed) setTarget(null);
+  useEnvironmentQuery(
+    target === null || !listed
+      ? null
+      : issueEnvironment.detail({
+          environmentId: target.environmentId,
+          input: issueDetailReference(target),
+        }),
+  );
+  return useStableCallback((next: IssueRowTarget | null) => {
+    clearTimeout(timer.current);
+    if (next === null) {
+      setTarget(null);
+      return;
+    }
+    timer.current = setTimeout(() => setTarget(next), INTENT_DELAY_MS);
+  });
+}
+
+function copyIssueLink(url: string) {
+  void writeTextToClipboard(url, {
+    target: "link",
+    unavailableMessage: msg("Clipboard API is unavailable while copying link."),
+    failureMessage: msg("Failed to copy link to the clipboard."),
+  }).then(undefined, (error) =>
+    toastManager.add({
+      type: "error",
+      title: m(msg("Could not copy the link")),
+      description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+    }),
+  );
 }
 
 function hostOptionsFor(
@@ -201,6 +255,7 @@ export function IssuesPage() {
   const issuesSupported = useIssuesSupported();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
 
+  const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
   const capableEnvironments = environments.filter(
     (environment) => environment.serverConfig?.environment.capabilities.issues === true,
   );
@@ -213,13 +268,19 @@ export function IssuesPage() {
   );
   const hiddenProjects = issueProjectKeys(search.hideProjects);
 
-  const debouncedQuery = useDebouncedValue(search.q ?? "", 300);
+  const typedQuery = search.q ?? "";
+  const [sentQuery, setSentQuery] = useState(typedQuery);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounce timer that sends the typed query after SEARCH_DEBOUNCE_MS
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSentQuery(typedQuery), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [typedQuery]);
   const listInput: IssueListInput = {
     state: search.status,
     involvement: search.who,
     limit: PAGE_SIZE,
     ...(search.host ? { host: search.host } : {}),
-    ...(debouncedQuery ? { query: debouncedQuery } : {}),
+    ...(sentQuery ? { query: sentQuery } : {}),
     ...(search.label?.length ? { labels: search.label } : {}),
     ...(search.assignee ? { assignee: search.assignee } : {}),
     ...(search.order ? { sort: search.order } : {}),
@@ -321,7 +382,7 @@ export function IssuesPage() {
           ]),
         )
       : held;
-  const groups = groupIssues(shown, debouncedQuery, projects, search.order ?? "updated");
+  const groups = groupIssues(shown, sentQuery, projects, search.order ?? "updated");
   const filterScopes = issueFilterScopes(
     shown,
     projects.filter((project) => !hiddenProjects.has(pullRequestProjectKey(project))),
@@ -354,7 +415,7 @@ export function IssuesPage() {
       ...(merged.key ? { key: merged.key } : {}),
     };
     writeIssueListPreferences(issueListPreferences(next));
-    void navigate({ search: next });
+    void navigate({ search: next, replace: true });
   };
   const clearedSelection = {
     selectedEnvironmentId: undefined,
@@ -466,6 +527,10 @@ export function IssuesPage() {
     search.selectedEnvironmentId,
   ]);
 
+  const [maximized, setMaximized] = useState(false);
+  const rightPanelMaximized = rightPanelState.isOpen && maximized;
+  if (!rightPanelState.isOpen && maximized) setMaximized(false);
+
   const closeSurfaces = (surfaces: readonly RightPanelSurface[]) => {
     if (rightPanelRef === null) return;
     useRightPanelStore.getState().closeSurfaces(
@@ -488,40 +553,93 @@ export function IssuesPage() {
     selectSurfaceInUrl(panelSurface);
   };
 
-  const rightPanelTabsRef = useRef<RightPanelTabsHandle>(null);
-  const onRightPanelKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || isCommandPaletteOpen() || panelSurface === null) return;
-    const command = resolveShortcutCommand(event, keybindings, {
-      context: { ...getShortcutContext(), rightPanelOpen: rightPanelState.isOpen },
+  const toggleRightPanelMaximized = () => {
+    if (rightPanelState.isOpen) {
+      setMaximized((value) => !value);
+      return;
+    }
+    // A closed panel opens straight into maximized.
+    if (panelSurface === null) return;
+    toggleRightPanel();
+    setMaximized(true);
+  };
+
+  const activeSurfaceId = rightPanelState.isOpen ? panelSurface?.id : undefined;
+  const openPullRequestBeside = (reference: PullRequestRef) => {
+    if (rightPanelRef === null || panelEnvironmentId === null) return;
+    useRightPanelStore.getState().openPullRequest(rightPanelRef, {
+      projectId: reference.projectId,
+      repository: reference.repository,
+      number: reference.number,
+      ...(reference.host === undefined ? {} : { host: reference.host }),
+      environmentId: panelEnvironmentId,
     });
-    if (command === "rightPanel.close" && !rightPanelState.isOpen) return;
-    if (command !== "rightPanel.toggle" && command !== "rightPanel.close") return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (event.repeat) return;
-    if (command === "rightPanel.close") {
-      if (!rightPanelTabsRef.current?.closeSelectedTabs()) closeSurfaces([panelSurface]);
-    } else toggleRightPanel();
+  };
+
+  const openIssueSurface =
+    rightPanelState.isOpen && renderedSurface?.kind === "issue" ? renderedSurface : null;
+  const openIssueDetail = useEnvironmentQuery(
+    openIssueSurface === null || panelEnvironmentId === null
+      ? null
+      : issueEnvironment.detail({
+          environmentId: panelEnvironmentId,
+          input: issueDetailReference(openIssueSurface),
+        }),
+  ).data;
+  const openIssueUrl = openIssueSurface?.url ?? panelListEntry?.url ?? openIssueDetail?.url;
+  const openPullRequestUrl = useOpenPanelPullRequestUrl(rightPanelRef);
+  const rightPanelTabsRef = useRef<RightPanelTabsHandle>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useListPageShortcuts(keybindings, {
+    "rightPanel.close":
+      rightPanelState.isOpen && panelSurface !== null
+        ? () => {
+            if (!rightPanelTabsRef.current?.closeSelectedTabs()) closeSurfaces([panelSurface]);
+          }
+        : null,
+    "rightPanel.toggle": panelSurface === null ? null : toggleRightPanel,
+    "rightPanel.toggleMaximized":
+      rightPanelState.isOpen || panelSurface !== null ? toggleRightPanelMaximized : null,
+    "thread.copyReference": openIssueUrl
+      ? () => copyIssueLink(openIssueUrl)
+      : openPullRequestUrl
+        ? () => copyChangeRequestLink(openPullRequestUrl)
+        : null,
+  });
+  const panelChrome = useListPagePanelChrome({
+    supported: rightPanelRef !== null,
+    present: presence.present,
+    open: rightPanelState.isOpen,
+    available: panelSurface !== null,
+    maximized: rightPanelMaximized,
+    unavailableLabel: gt("Select an issue first"),
+    keybindings,
+    onToggle: toggleRightPanel,
+    onToggleMaximized: toggleRightPanelMaximized,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the document right panel shortcut
-  useEffect(() => {
-    document.addEventListener("keydown", onRightPanelKeyDown);
-    return () => document.removeEventListener("keydown", onRightPanelKeyDown);
-  }, []);
-
-  // Every writable scope the workspace has, for the composer.
+  const listedRows = new Set(
+    groups.flatMap((group) =>
+      group.rows.map((row) => `${row.environmentId}\u0000${issueEntryKey(row)}`),
+    ),
+  );
+  const prefetchIssue = useIssueIntentPrefetch((target) =>
+    listedRows.has(`${target.environmentId}\u0000${issueEntryKey(target)}`),
+  );
 
   const showTracker = groups.length > 1;
   const noneAnswered = list.answers.length === 0;
+  const loadingGhost = <PullRequestListGhost rows={7} caption={gt("Loading issues…")} />;
 
-  const listBody: ReactNode = !issuesSupported ? (
+  const listBody: ReactNode = !capabilityKnown ? (
+    loadingGhost
+  ) : !issuesSupported ? (
     <PullRequestsUnavailableState
       title={gt("Issues unavailable")}
-      error={gt("Update this environment's T3 Code server to browse issues.")}
+      error={gt("Update your T3 Code servers to browse issues.")}
     />
   ) : noneAnswered && list.isPending ? (
-    <PullRequestListGhost />
+    loadingGhost
   ) : noneAnswered && list.error ? (
     <PullRequestsUnavailableState
       error={list.error}
@@ -559,37 +677,22 @@ export function IssuesPage() {
       </EmptyHeader>
     </Empty>
   ) : (
-    <div className="flex flex-col gap-6">
-      {list.error ? (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
-          <span>
-            <T>
-              <Var>{list.error}</Var> Showing the issues that loaded.
-            </T>
-          </span>
-          <Button size="xs" variant="outline" onClick={list.retry}>
-            <T>Retry</T>
-          </Button>
-        </div>
-      ) : null}
+    <div className="space-y-3">
       {groups.map((group) => {
         const presentation = issueTrackerPresentation(group.tracker.tracker);
         const showScope = new Set(group.rows.map((row) => row.scope.toLowerCase())).size > 1;
         return (
-          <section key={issueTrackerKey(group.tracker)} className="flex flex-col gap-1">
-            <h2 className="flex min-w-0 items-center gap-1.5 whitespace-nowrap px-3 text-xs font-medium text-muted-foreground">
-              <presentation.Icon aria-hidden className="size-3.5 shrink-0" />
-              <span className="shrink-0">{presentation.providerName}</span>
-              <span className="min-w-0 truncate font-normal">
-                {presentation.providerName.toLowerCase() !== group.tracker.host
-                  ? `· ${group.tracker.host} `
-                  : null}
-                ·{" "}
-                {gt("{count, plural, one {{count} project} other {{count} projects}}", {
-                  count: group.tracker.projectCount,
-                })}
-              </span>
-            </h2>
+          <section key={issueTrackerKey(group.tracker)} className="space-y-0.5">
+            <ListGroupHeader
+              icon={presentation.Icon}
+              label={presentation.providerName}
+              detail={
+                presentation.providerName.toLowerCase() !== group.tracker.host
+                  ? group.tracker.host
+                  : undefined
+              }
+              count={group.rows.length}
+            />
             {!group.tracker.configured ? (
               <p className="px-3 text-sm text-muted-foreground">
                 {group.tracker.detail === null
@@ -607,11 +710,7 @@ export function IssuesPage() {
             ))}
             {group.tracker.configured && group.rows.length === 0 && group.errors.length === 0 ? (
               <p className="px-3 text-sm text-muted-foreground">
-                {debouncedQuery ? (
-                  <T>Nothing matches that.</T>
-                ) : (
-                  <T>No issues under these filters.</T>
-                )}
+                {sentQuery ? <T>Nothing matches that.</T> : <T>No issues under these filters.</T>}
               </p>
             ) : null}
             {group.rows.map((row) => {
@@ -635,6 +734,7 @@ export function IssuesPage() {
                     ? { environmentLabel: environmentLabels.get(row.environmentId) }
                     : {})}
                   onSelect={selectEntry}
+                  onIntent={prefetchIssue}
                 />
               );
             })}
@@ -645,153 +745,156 @@ export function IssuesPage() {
                   {moreFailure === null ? null : (
                     <p className="px-3 text-xs text-destructive">{moreFailure}</p>
                   )}
-                  <Button
-                    size="sm"
-                    variant="ghost-muted"
-                    className="self-start"
-                    disabled={loadingMore !== null}
-                    onClick={() => void loadMore(environmentId, group.tracker.host)}
+                  <ListLoadMoreFooter
+                    loading={loadingMore === `${environmentId} ${group.tracker.host}`}
+                    loadingLabel={gt("Loading more")}
                   >
-                    {loadingMore === `${environmentId} ${group.tracker.host}` ? (
-                      <T>Loading…</T>
-                    ) : moreFailure === null ? (
-                      <T>Load more</T>
-                    ) : (
-                      <T>Retry</T>
-                    )}
-                  </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={loadingMore !== null}
+                      onClick={() => void loadMore(environmentId, group.tracker.host)}
+                    >
+                      {moreFailure === null ? <T>Load more</T> : <T>Retry</T>}
+                    </Button>
+                  </ListLoadMoreFooter>
                 </Fragment>
               );
             })}
           </section>
         );
       })}
+      {list.error ? (
+        <ListFailureBanner onRetry={list.retry}>
+          <T>
+            <Var>{list.error}</Var> Showing the issues that loaded.
+          </T>
+        </ListFailureBanner>
+      ) : null}
     </div>
+  );
+
+  const hostLabel = gt("Filter by tracker");
+  const onHost = (host: string) => updateSearch({ host: host || undefined });
+  const stateOptions = resolveFilterOptions(STATE_TABS, resolve);
+  const involvementOptions = resolveFilterOptions(INVOLVEMENT_TABS, resolve);
+  const searchInput = (
+    <PullRequestSearchInput
+      value={typedQuery}
+      label={gt("Search issues")}
+      placeholder={gt("Search issues")}
+      busy={typedQuery !== sentQuery || (sentQuery.length > 0 && list.isPending)}
+      onChange={(q) => updateSearch({ q: q || undefined })}
+      onSubmit={setSentQuery}
+    />
   );
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="relative flex min-h-0 flex-1">
-        <div className="@container/issue-list flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
-          <WorkspacePageHeader
-            electron={isElectron}
-            reserveNativeControls={!rightPanelState.isOpen}
-            className="relative bg-background"
-          >
-            <WorkspaceBreadcrumb ariaLabel={gt("Issues breadcrumb")}>
-              <WorkspaceBreadcrumbItem current>
-                <h1 className="truncate">
-                  <T context="page title, list of issues">Issues</T>
-                </h1>
-              </WorkspaceBreadcrumbItem>
-            </WorkspaceBreadcrumb>
-            <div className="min-w-0 flex-1" />
-            <div
-              className="flex items-center gap-1 [-webkit-app-region:no-drag]"
-              data-workspace-titlebar-controls
-            >
-              <PanelLayoutControls
-                showTerminalControl={false}
-                showThreadPanelControl={false}
-                terminalAvailable={false}
-                terminalOpen={false}
-                terminalShortcutLabel={null}
-                threadPanelOpen={false}
-                threadPanelPresentation="inline"
-                threadPanelShortcutLabel={null}
-                onToggleThreadPanel={() => undefined}
-                rightPanelAvailable={panelSurface !== null}
-                rightPanelOpen={rightPanelState.isOpen}
-                rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
-                rightPanelUnavailableLabel={gt("Select an issue first")}
-                onToggleTerminal={() => undefined}
-                onToggleRightPanel={toggleRightPanel}
+        {panelChrome.overlay}
+        <WorkspaceListColumn
+          area="issues"
+          areaLabel={gt("Issues")}
+          title={<T context="page title, list of issues">Issues</T>}
+          breadcrumbLabel={gt("Issues breadcrumb")}
+          condensedBreadcrumbLabel={gt("Issue scope")}
+          searchLabel={gt("Search issues")}
+          refreshLabel={gt("Refresh issues")}
+          condensedFilters={
+            <>
+              <PullRequestCompactFilterMenu
+                label={gt("Filter by state")}
+                value={search.status}
+                options={stateOptions}
+                onChange={(status) => updateSearch({ status })}
+                className="shrink-0"
               />
-            </div>
-          </WorkspacePageHeader>
-
-          <div className="topbar-scroll-fade scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto">
-            <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="min-w-0 basis-full @lg/issue-list:min-w-48 @lg/issue-list:basis-0 @lg/issue-list:flex-1">
-                  <PullRequestSearchInput
-                    value={search.q ?? ""}
-                    label={gt("Search issues")}
-                    placeholder={gt("Search issues")}
-                    busy={
-                      (search.q ?? "") !== debouncedQuery ||
-                      (debouncedQuery.length > 0 && list.isPending)
-                    }
-                    onChange={(q) => updateSearch({ q: q || undefined })}
-                    onSubmit={(q) => updateSearch({ q: q || undefined })}
-                  />
-                </div>
+              <PullRequestCompactFilterMenu
+                label={gt("Filter by involvement")}
+                value={search.who}
+                options={involvementOptions}
+                onChange={(who) => updateSearch({ who })}
+              />
+              {hostOptions.length > 2 ? (
                 <PullRequestCompactFilterMenu
-                  label={gt("Sort issues")}
-                  triggerIcon={<ArrowDownUpIcon aria-hidden className="size-4" />}
-                  triggerLabel={gt("Sort", { $context: "verb, button that sorts a list" })}
-                  outlined
-                  value={search.order ?? "updated"}
-                  options={resolveFilterOptions(SORT_OPTIONS, resolve)}
-                  onChange={(order) =>
-                    updateSearch({ order: order === "created" ? "created" : undefined })
-                  }
+                  label={hostLabel}
+                  value={search.host ?? ""}
+                  options={hostOptions}
+                  onChange={onHost}
                 />
-                <IssueFiltersMenu
-                  state={search.status}
-                  stateOptions={resolveFilterOptions(STATE_TABS, resolve)}
-                  onState={(status) => updateSearch({ status })}
-                  involvement={search.who}
-                  involvementOptions={resolveFilterOptions(INVOLVEMENT_TABS, resolve)}
-                  onInvolvement={(who) => updateSearch({ who })}
-                  scopes={filterScopes}
-                  labels={search.label ?? []}
-                  onLabels={(label) => updateSearch({ label })}
-                  assignee={search.assignee}
-                  onAssignee={(assignee) => updateSearch({ assignee })}
-                  projects={filterProjects}
-                  hiddenProjects={hiddenProjects}
-                  onHiddenProjects={(hideProjects) => updateSearch({ hideProjects })}
-                />
-                <SavedViewsMenu
-                  kind={ISSUE_SAVED_VIEWS}
-                  preferences={search}
-                  onApply={(view) =>
-                    // Explicit clears replace the old list scope; the selected issue stays open.
-                    updateSearch({
-                      who: view.who,
-                      status: view.status,
-                      hideProjects: view.hideProjects,
-                      host: view.host,
-                      q: view.q,
-                      label: view.label,
-                      assignee: view.assignee,
-                      order: view.order,
-                    })
-                  }
-                />
-                {hostOptions.length > 1 ? (
-                  <FilterMenu
-                    label={gt("Filter by tracker")}
-                    value={search.host ?? ""}
-                    options={hostOptions}
-                    onChange={(host) => updateSearch({ host: host || undefined })}
-                  />
-                ) : null}
-                <Button
-                  size="icon"
-                  variant="outline"
-                  aria-label={gt("Refresh issues")}
-                  onClick={list.refresh}
-                  disabled={list.isPending}
-                >
-                  <RefreshIcon size="md" refreshing={list.isPending} />
-                </Button>
-              </div>
-              {listBody}
-            </WorkspacePageContainer>
-          </div>
-        </div>
+              ) : null}
+            </>
+          }
+          toolbar={
+            <>
+              <PullRequestCompactFilterMenu
+                label={gt("Sort issues")}
+                triggerIcon={<ArrowDownUpIcon aria-hidden className="size-4" />}
+                triggerLabel={gt("Sort", { $context: "verb, sort a list" })}
+                outlined
+                value={search.order ?? "updated"}
+                options={resolveFilterOptions(SORT_OPTIONS, resolve)}
+                onChange={(order) =>
+                  updateSearch({ order: order === "created" ? "created" : undefined })
+                }
+              />
+              <IssueFiltersMenu
+                state={search.status}
+                stateOptions={stateOptions}
+                onState={(status) => updateSearch({ status })}
+                involvement={search.who}
+                involvementOptions={involvementOptions}
+                onInvolvement={(who) => updateSearch({ who })}
+                scopes={filterScopes}
+                labels={search.label ?? []}
+                onLabels={(label) => updateSearch({ label })}
+                assignee={search.assignee}
+                onAssignee={(assignee) => updateSearch({ assignee })}
+                projects={filterProjects}
+                hiddenProjects={hiddenProjects}
+                onHiddenProjects={(hideProjects) => updateSearch({ hideProjects })}
+              />
+              <SavedViewsMenu
+                kind={ISSUE_SAVED_VIEWS}
+                preferences={search}
+                onApply={(view) =>
+                  // Explicit clears replace the old list scope; the selected issue stays open.
+                  updateSearch({
+                    who: view.who,
+                    status: view.status,
+                    hideProjects: view.hideProjects,
+                    host: view.host,
+                    q: view.q,
+                    label: view.label,
+                    assignee: view.assignee,
+                    order: view.order,
+                  })
+                }
+              />
+              <PullRequestCompactFilterMenu
+                label={hostLabel}
+                outlined
+                iconOnly={search.host !== undefined}
+                triggerIcon={<Plug2Icon aria-hidden className="size-4" />}
+                triggerLabel={gt("All", { $context: "all providers" })}
+                value={search.host ?? ""}
+                options={hostOptions}
+                onChange={onHost}
+              />
+            </>
+          }
+          refreshing={list.isPending}
+          onRefresh={list.refresh}
+          searchValue={typedQuery}
+          searchInput={searchInput}
+          rightPanelControl={panelChrome.rightPanelControl}
+          titlebarControls={panelChrome.titlebarControls}
+          rightPanelOpen={rightPanelState.isOpen}
+          maximizedAway={rightPanelMaximized}
+          listBody={listBody}
+          scrollRef={scrollRef}
+        />
 
         {presence.present &&
         renderedSurface &&
@@ -801,8 +904,9 @@ export function IssuesPage() {
             ref={rightPanelTabsRef}
             mode="inline"
             open={rightPanelState.isOpen}
+            maximized={rightPanelMaximized}
             keybindings={keybindings}
-            getShortcutContext={getShortcutContext}
+            getShortcutContext={getListPageShortcutContext}
             widthStorageKey="t3code:issue-panel-width"
             defaultWidth={typeof window === "undefined" ? 640 : Math.floor(window.innerWidth / 2)}
             surfaces={presence.value?.surfaces ?? []}
@@ -861,22 +965,11 @@ export function IssuesPage() {
                   key={`${panelEnvironmentId}:${renderedSurface.id}`}
                   environmentId={panelEnvironmentId}
                   listEntry={panelListEntry}
-                  reference={{
-                    projectId: renderedSurface.projectId as ProjectId,
-                    tracker: renderedSurface.tracker as IssueTrackerKind,
-                    ...(renderedSurface.host ? { host: renderedSurface.host } : {}),
-                    scope: renderedSurface.scope,
-                    key: renderedSurface.key,
-                  }}
-                  onSelectPullRequest={(reference) => {
-                    useRightPanelStore.getState().openPullRequest(rightPanelRef, {
-                      projectId: reference.projectId,
-                      repository: reference.repository,
-                      number: reference.number,
-                      ...(reference.host === undefined ? {} : { host: reference.host }),
-                      environmentId: panelEnvironmentId,
-                    });
-                  }}
+                  url={renderedSurface.url}
+                  shortcutsEnabled={activeSurfaceId === renderedSurface.id}
+                  getShortcutContext={getListPageShortcutContext}
+                  reference={issueDetailReference(renderedSurface)}
+                  onSelectPullRequest={openPullRequestBeside}
                   onSelectIssue={({ host, ...reference }) =>
                     selectEntry({
                       ...reference,
@@ -888,9 +981,10 @@ export function IssuesPage() {
               ) : (
                 <PullRequestDetailPanel
                   key={renderedSurface.id}
-                  getShortcutContext={getShortcutContext}
-                  shortcutsEnabled={panelSurface?.id === renderedSurface.id}
+                  getShortcutContext={getListPageShortcutContext}
+                  shortcutsEnabled={activeSurfaceId === renderedSurface.id}
                   environmentId={panelEnvironmentId}
+                  onSelectPullRequest={openPullRequestBeside}
                   reference={{
                     projectId: (renderedSurface as PullRequestSurface).projectId as ProjectId,
                     repository: (renderedSurface as PullRequestSurface).repository,
@@ -906,44 +1000,5 @@ export function IssuesPage() {
         ) : null}
       </div>
     </SidebarInset>
-  );
-}
-
-function FilterMenu<Value extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: Value;
-  options: ReadonlyArray<PullRequestFilterOption<Value>>;
-  onChange: (value: Value) => void;
-}) {
-  const current = options.find((option) => option.value === value) ?? options[0];
-  if (!current) return null;
-  return (
-    <Menu>
-      <MenuTrigger aria-label={`${label}: ${current.label}`} render={<Button variant="outline" />}>
-        <PullRequestFilterOptionIcon option={current} />
-        <span className="truncate">{current.label}</span>
-      </MenuTrigger>
-      <MenuPopup align="start">
-        <MenuRadioGroup value={value} onValueChange={(next) => onChange(next as Value)}>
-          {options.map((option) => (
-            <MenuRadioItem
-              key={option.value}
-              value={option.value}
-              disabled={option.unavailable !== undefined}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <PullRequestFilterOptionIcon option={option} />
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
-              </span>
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
-      </MenuPopup>
-    </Menu>
   );
 }

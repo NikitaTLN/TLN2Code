@@ -1,4 +1,5 @@
 import type { IssueCandidatesTarget } from "@t3tools/client-runtime/state/issues";
+import { sortProjectsByGroupOrder } from "@t3tools/client-runtime/state/project-grouping";
 import type {
   EnvironmentId,
   IssueInvolvement,
@@ -24,6 +25,7 @@ import {
   MenuSubTrigger,
   MenuTrigger,
 } from "~/components/ui/menu";
+import { useSidebarProjectGroups } from "~/hooks/useSidebarProjectGroups";
 import { useIssueFilterCandidates } from "~/state/issues";
 
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
@@ -161,10 +163,10 @@ function ProjectChoices(props: {
 }) {
   const gt = useGT();
   const [query, setQuery] = useState("");
+  // Read only while the submenu is open: the sidebar's order changes with its activity.
+  const projects = sortProjectsByGroupOrder(props.projects, useSidebarProjectGroups());
   const needle = query.trim().toLowerCase();
-  const visible = props.projects.filter((project) =>
-    matchesIssueFilterQuery(needle, project.title),
-  );
+  const visible = projects.filter((project) => matchesIssueFilterQuery(needle, project.title));
   const pairsOf = (keys: Iterable<string>) =>
     [...keys].map((key) => JSON.parse(key) as readonly [EnvironmentId, ProjectId]);
   const allShown = props.hidden.size === 0;

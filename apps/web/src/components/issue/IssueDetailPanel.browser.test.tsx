@@ -112,11 +112,11 @@ describe("IssueDetailPanel", () => {
         threadRef={threadRef}
       />,
     );
-    const number = screen.getByRole("link", { name: "Open #7 on GitHub" });
-    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
-    (await number.element()).dispatchEvent(click);
+    const number = screen.getByRole("button", { name: "Open #7 on GitHub" });
+    (await number.element()).dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true }),
+    );
 
-    expect(click.defaultPrevented).toBe(true);
     expect(state.openLink).toHaveBeenCalledOnce();
     expect(state.openLink).toHaveBeenCalledWith(url, { event: expect.anything() });
   });

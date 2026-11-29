@@ -6,14 +6,17 @@ import { cn } from "~/lib/utils";
 import { formatRelativeTimeLabel } from "~/timestampFormat";
 
 import { Button } from "../ui/button";
-import { PullRequestDetailTitleRow } from "../pullRequest/PullRequestDetailLayout";
 import { GhostBar } from "../pullRequest/PullRequestGhosts";
 import {
   PullRequestActorLabel,
   PullRequestLabelChip,
   PullRequestMetaLine,
 } from "../pullRequest/pullRequestPresentation";
-import { IssueStateGlyph, issueTrackerPresentation } from "./issuePresentation";
+import {
+  IssueStateGlyph,
+  issueStatePresentation,
+  issueTrackerPresentation,
+} from "./issuePresentation";
 
 /** The issue panel while its detail loads, showing what the list row already knows. */
 export function IssueDetailGhost({ seed }: { seed?: IssueListEntry | null }) {
@@ -25,21 +28,25 @@ export function IssueDetailGhost({ seed }: { seed?: IssueListEntry | null }) {
       role="status"
       aria-label={gt("Loading issue")}
       className={cn(
-        "scrollbar-gutter-both flex h-full min-h-0 flex-col gap-4 overflow-hidden px-4 pt-3 pb-4",
+        "scrollbar-gutter-both flex h-full min-h-0 flex-col gap-4 overflow-hidden px-4 pb-4",
         !seed && "motion-safe:animate-skeleton",
       )}
     >
       {seed && tracker ? (
         <>
-          <PullRequestDetailTitleRow className="gap-2">
-            <IssueStateGlyph state={seed.state} />
-            <span className="shrink-0 font-mono text-xs text-muted-foreground">
+          {/* The crumb row the loaded panel opens with: scope, key, then the state on the right. */}
+          <div className="-mb-3 flex h-7 min-w-0 items-center gap-1 text-sm text-muted-foreground sm:text-xs">
+            <span className="min-w-0 truncate font-medium">{seed.scope}</span>
+            <span
+              className={cn(
+                "shrink-0 font-medium",
+                issueStatePresentation(seed.state).toneClassName,
+              )}
+            >
               {seed.displayKey}
             </span>
-            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-              <tracker.Icon aria-hidden className="mr-1 inline size-3 align-[-2px]" />
-              {seed.scope}
-            </span>
+            <span className="flex-1" />
+            <IssueStateGlyph state={seed.state} />
             <Button
               size="icon-xs"
               variant="ghost"
@@ -48,7 +55,7 @@ export function IssueDetailGhost({ seed }: { seed?: IssueListEntry | null }) {
             >
               <ExternalLinkIcon aria-hidden className="size-3.5" />
             </Button>
-          </PullRequestDetailTitleRow>
+          </div>
           {/* Leaves room for the edit button, so the title wraps the same once loaded. */}
           <h2 className="pr-7 text-base font-semibold leading-snug">{seed.title}</h2>
           <PullRequestMetaLine className="text-xs text-muted-foreground">

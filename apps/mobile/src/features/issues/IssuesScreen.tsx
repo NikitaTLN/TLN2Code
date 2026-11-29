@@ -64,7 +64,7 @@ const STATES = {
   all: msg("All states"),
 } as const satisfies Record<IssueListState, string>;
 const INVOLVEMENT = {
-  all: msg("Everyone", { $context: "issue filter" }),
+  all: msg("All issues"),
   assigned: msg("Assigned to you"),
   authored: msg("Opened by you"),
   mentioned: msg("Mentioning you"),

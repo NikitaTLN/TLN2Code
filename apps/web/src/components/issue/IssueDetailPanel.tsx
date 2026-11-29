@@ -28,19 +28,24 @@ import type {
   PullRequestRef,
   ScopedThreadRef,
 } from "@t3tools/contracts";
-import {
-  CheckIcon,
-  ChevronDownIcon,
-  ExternalLinkIcon,
-  TagIcon,
-  UserPlusIcon,
-  UsersIcon,
-} from "lucide-react";
+import { CheckIcon, ChevronDownIcon, TagIcon, UserPlusIcon, UsersIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  use,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
-import { RefreshIcon } from "~/components/ui/refresh-icon";
+import { isCommandPaletteOpen } from "~/commandPaletteBus";
+import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { m } from "~/i18n/messages";
+import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
+import { primaryServerKeybindingsAtom } from "~/state/server";
 import { issueEnvironment, refreshIssueLists } from "~/state/issues";
 import { useProjects } from "~/state/entities";
 import { useEnvironmentQuery } from "~/state/query";
@@ -53,14 +58,21 @@ import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
 import { Input } from "../ui/input";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { BackgroundThreadContext } from "../chat/backgroundThread";
 import { cn } from "~/lib/utils";
 import { LRUCache } from "~/lib/lruCache";
 import { PullRequestMetaRow, PullRequestSection } from "../pullRequest/PullRequestSummaryTab";
 import { holdScrollTop } from "../pullRequest/holdLinkedNodeInView";
 import { toastManager } from "../ui/toast";
 import { PullRequestCandidatePicker } from "../pullRequest/PullRequestCandidatePicker";
+import {
+  DetailActionsMenuTrigger,
+  DetailLinkActions,
+  DetailRefreshMenuItem,
+} from "../pullRequest/PullRequestActionsMenu";
 import { PullRequestCommentBody } from "../pullRequest/PullRequestCommentBody";
+import { DetailCrumbs } from "../pullRequest/PullRequestDetailCrumbs";
 import { PullRequestDetailTitleRow } from "../pullRequest/PullRequestDetailLayout";
 import { PullRequestEditButton } from "../pullRequest/PullRequestEditButton";
 import {
@@ -427,6 +439,59 @@ function IssueEventText({
   );
 }
 
+/** What else the reader can do with the issue, behind the header's overflow button. */
+function IssueActionsMenu({
+  environmentId,
+  reference,
+  detail,
+  threadRef,
+  refreshing,
+  onRefresh,
+  openOnHostText,
+  copyReference,
+  onThreadPickerOpenChange,
+}: {
+  environmentId: EnvironmentId;
+  reference: IssueRef & { readonly host: string };
+  detail: IssueDetail;
+  threadRef: ScopedThreadRef | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+  openOnHostText: string;
+  copyReference: (value: string, failureTitle: string) => void;
+  onThreadPickerOpenChange: (open: boolean) => void;
+}) {
+  const gt = useGT();
+  return (
+    <Menu>
+      <DetailActionsMenuTrigger
+        label={refreshing ? gt("Refreshing issue") : gt("More issue actions")}
+        refreshing={refreshing}
+      />
+      <MenuPopup align="end" side="bottom">
+        <IssueThreadLinks
+          display="menu-item"
+          environmentId={environmentId}
+          reference={reference}
+          issue={detail}
+          threadRef={threadRef}
+          onPickerOpenChange={onThreadPickerOpenChange}
+        />
+        <DetailRefreshMenuItem refreshing={refreshing} onRefresh={onRefresh} />
+        <MenuSeparator />
+        <DetailLinkActions
+          url={detail.url}
+          threadRef={threadRef}
+          openOnHostText={openOnHostText}
+          copyLink={() => copyReference(detail.url, m(msg("Failed to copy issue link")))}
+          copyKey={() => copyReference(detail.displayKey, m(msg("Failed to copy issue key")))}
+          copyKeyLabel={<T>Copy issue key</T>}
+        />
+      </MenuPopup>
+    </Menu>
+  );
+}
+
 const issueScrollPositions = new LRUCache<number>(128, 64 * 1024);
 
 export function IssueDetailPanel({
@@ -434,14 +499,22 @@ export function IssueDetailPanel({
   reference,
   threadRef = null,
   listEntry = null,
+  url,
   onSelectPullRequest,
   onSelectIssue,
+  shortcutsEnabled = false,
+  getShortcutContext,
 }: {
   environmentId: EnvironmentId;
   reference: IssueRef;
   /** The list row this issue was opened from, shown until the detail arrives. */
   listEntry?: IssueListEntry | null;
+  /** Where the issue lives, for the load error's link when no list row knows it. */
+  url?: string | undefined;
   threadRef?: ScopedThreadRef | null;
+  /** This panel is the active surface, so the copy-key shortcut copies its key. */
+  shortcutsEnabled?: boolean;
+  getShortcutContext?: (() => ShortcutMatchContext) | undefined;
   /** Opens a linked change request beside this one; absent, the link goes to the host. */
   onSelectPullRequest?: ((reference: PullRequestRef) => void) | undefined;
   /** Opens a referenced issue beside this one; absent, the link goes to the host. */
@@ -482,7 +555,46 @@ export function IssueDetailPanel({
           detail.url,
         ]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLDivElement>(null);
+  const [condensed, setCondensed] = useState(false);
+  const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   const restoringScroll = useRef(false);
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const { copyToClipboard: copyReference } = useCopyToClipboard<string>({
+    target: {
+      target: "issue reference",
+      unavailableMessage: msg("Clipboard API is unavailable while copying issue reference."),
+      failureMessage: msg("Failed to copy issue reference to the clipboard."),
+    },
+    onError: (error, failureTitle) =>
+      toastManager.add({ type: "error", title: failureTitle, description: error.message }),
+  });
+  const backgroundThread = use(BackgroundThreadContext);
+  const copyKeyFromShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      detail === null ||
+      event.defaultPrevented ||
+      isCommandPaletteOpen() ||
+      (event.target instanceof Element && event.target.closest("[data-keybinding-capture]"))
+    )
+      return;
+    const command = resolveShortcutCommand(
+      event,
+      keybindings,
+      getShortcutContext ? { context: getShortcutContext() } : undefined,
+    );
+    if (command !== "pullRequest.copyNumber") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) copyReference(detail.displayKey, m(msg("Failed to copy issue key")));
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown capture listener for the copy-key shortcut
+  useEffect(() => {
+    if (!shortcutsEnabled || backgroundThread) return;
+    const onKeyDown = (event: KeyboardEvent) => copyKeyFromShortcut(event);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [backgroundThread, shortcutsEnabled]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores the issue scroller before paint, including when detail loads after a remount
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -497,11 +609,23 @@ export function IssueDetailPanel({
 
   if (detail === null) {
     if (detailQuery.error !== null && !detailQuery.isPending) {
+      const hostUrl = listEntry?.url ?? url;
       return (
         <PullRequestsUnavailableState
           title={gt("Could not load this issue")}
           error={detailQuery.error}
           onRetry={detailQuery.refresh}
+          {...(hostUrl
+            ? {
+                host: {
+                  url: hostUrl,
+                  threadRef,
+                  openLabel: gt("Open on {provider}", {
+                    provider: issueTrackerPresentation(reference.tracker).providerName,
+                  }),
+                },
+              }
+            : {})}
         />
       );
     }
@@ -523,6 +647,16 @@ export function IssueDetailPanel({
   const otherStates = access.states;
   const tracker = issueTrackerPresentation(detail.tracker);
   const currentState = issueStatePresentation(detail.state);
+  const openOnHostText = gt("Open on {provider}", { provider: tracker.providerName });
+  const hostedReference = { ...reference, host: reference.host ?? detail.host };
+  const refresh = () =>
+    void pager.refresh(registry, () => {
+      issueEnvironment.oweDetailRefresh(registry, detailAtom);
+      return executeAtomQuery(registry, detailAtom, {
+        refresh: true,
+        reportFailure: false,
+      });
+    });
 
   const host = reference.host === undefined ? {} : { host: reference.host };
   const openEventSource = (source: IssueEventReference) => {
@@ -645,16 +779,72 @@ export function IssueDetailPanel({
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
+      {threadPickerOpen ? (
+        <IssueThreadLinks
+          key={`${environmentId}:${detail.url}`}
+          display="picker"
+          environmentId={environmentId}
+          reference={hostedReference}
+          issue={detail}
+          threadRef={null}
+          onPickerOpenChange={setThreadPickerOpen}
+        />
+      ) : null}
+      <div
+        className={cn(
+          "grid min-w-0 shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 border-b",
+          condensed ? "border-border/60" : "border-transparent",
+        )}
+      >
+        <DetailCrumbs
+          item={detail}
+          threadRef={threadRef}
+          toneClassName={currentState.toneClassName}
+          condensed={condensed}
+          scopeLink={null}
+          keyLabel={gt("Open {issue} on {provider}", {
+            issue: detail.displayKey,
+            provider: tracker.providerName,
+          })}
+          openOnHostText={openOnHostText}
+          back={undefined}
+        />
+        <div className="mr-4 flex h-7 shrink-0 select-none items-center justify-end gap-1">
+          {stateControl}
+          <IssueThreadLinks
+            key={`${environmentId}:${detail.url}`}
+            display="count"
+            environmentId={environmentId}
+            reference={hostedReference}
+            issue={detail}
+            threadRef={threadRef}
+          />
+          <IssueActionsMenu
+            environmentId={environmentId}
+            reference={hostedReference}
+            detail={detail}
+            threadRef={threadRef}
+            refreshing={detailQuery.isPending}
+            onRefresh={refresh}
+            openOnHostText={openOnHostText}
+            copyReference={copyReference}
+            onThreadPickerOpenChange={setThreadPickerOpen}
+          />
+        </div>
+      </div>
       <div
         ref={scrollRef}
         onScroll={(event) => {
+          const scroller = event.currentTarget;
           if (scrollKey !== null && !restoringScroll.current) {
-            issueScrollPositions.set(
-              scrollKey,
-              event.currentTarget.scrollTop,
-              8 + scrollKey.length * 2,
-            );
+            issueScrollPositions.set(scrollKey, scroller.scrollTop, 8 + scrollKey.length * 2);
           }
+          const title = titleRef.current;
+          if (title === null) return;
+          // Both offsets are from the panel root, so their difference ignores scrolling.
+          const next =
+            scroller.scrollTop >= title.offsetTop - scroller.offsetTop + title.offsetHeight;
+          if (next !== condensed) setCondensed(next);
         }}
         className={cn(
           "min-h-0 flex-1 overflow-y-auto",
@@ -664,53 +854,6 @@ export function IssueDetailPanel({
         data-pull-request-summary-scroll
       >
         <div className="px-4 pb-1">
-          <PullRequestDetailTitleRow className="h-7 gap-1 text-sm sm:text-xs">
-            <span className="min-w-0 truncate font-medium text-muted-foreground">
-              {detail.scope}
-            </span>
-            <InlineButton
-              className={cn("shrink-0 font-medium", currentState.toneClassName)}
-              aria-label={gt("Open {issue} on {provider}", {
-                issue: detail.displayKey,
-                provider: tracker.providerName,
-              })}
-              render={<a href={detail.url} target="_blank" rel="noopener noreferrer" />}
-              onClick={(event) => {
-                event.preventDefault();
-                void openLink(detail.url, { event }).catch(console.error);
-              }}
-            >
-              {detail.displayKey}
-              <ExternalLinkIcon aria-hidden className="size-2.5" />
-            </InlineButton>
-            <span className="flex-1" />
-            {stateControl}
-            <IssueThreadLinks
-              key={`${environmentId}:${detail.url}`}
-              environmentId={environmentId}
-              reference={{ ...reference, host: reference.host ?? detail.host }}
-              issue={detail}
-              threadRef={threadRef}
-            />
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={gt("Refresh issue")}
-              disabled={detailQuery.isPending}
-              onClick={() =>
-                void pager.refresh(registry, () => {
-                  issueEnvironment.oweDetailRefresh(registry, detailAtom);
-                  return executeAtomQuery(registry, detailAtom, {
-                    refresh: true,
-                    reportFailure: false,
-                  });
-                })
-              }
-            >
-              <RefreshIcon size="sm" refreshing={detailQuery.isPending} />
-            </Button>
-          </PullRequestDetailTitleRow>
-
           {detailQuery.error !== null && !detailQuery.isPending ? (
             <div className="mt-2">
               <Alert variant="error">
@@ -720,58 +863,60 @@ export function IssueDetailPanel({
             </div>
           ) : null}
 
-          {editing === "title" ? (
-            <form
-              className="mt-1 flex items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const next = titleDraft.trim();
-                if (next.length > 0 && next !== detail.title) void save({ title: next });
-                else setEditing(null);
-              }}
-            >
-              <Input
-                autoFocus
-                aria-label={gt("Issue title")}
-                value={titleDraft}
-                disabled={saving}
-                onChange={(event) => setTitleDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Escape") return;
+          <div ref={titleRef}>
+            {editing === "title" ? (
+              <form
+                className="mt-1 flex items-center gap-2"
+                onSubmit={(event) => {
                   event.preventDefault();
-                  event.stopPropagation();
-                  setEditing(null);
+                  const next = titleDraft.trim();
+                  if (next.length > 0 && next !== detail.title) void save({ title: next });
+                  else setEditing(null);
                 }}
-              />
-              <Button type="submit" size="sm" disabled={saving}>
-                <T>Save</T>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={saving}
-                onClick={() => setEditing(null)}
               >
-                <T>Cancel</T>
-              </Button>
-            </form>
-          ) : (
-            <PullRequestDetailTitleRow className="group mt-1 gap-1">
-              <h2 className="min-w-0 flex-1 text-base font-semibold leading-snug">
-                {detail.title}
-              </h2>
-              {canEdit ? (
-                <PullRequestEditButton
-                  aria-label={gt("Edit title")}
-                  onClick={() => {
-                    setTitleDraft(detail.title);
-                    setEditing("title");
+                <Input
+                  autoFocus
+                  aria-label={gt("Issue title")}
+                  value={titleDraft}
+                  disabled={saving}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Escape") return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setEditing(null);
                   }}
                 />
-              ) : null}
-            </PullRequestDetailTitleRow>
-          )}
+                <Button type="submit" size="sm" disabled={saving}>
+                  <T>Save</T>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={() => setEditing(null)}
+                >
+                  <T>Cancel</T>
+                </Button>
+              </form>
+            ) : (
+              <PullRequestDetailTitleRow className="group mt-1 gap-1">
+                <h2 className="min-w-0 flex-1 text-base font-semibold leading-snug">
+                  {detail.title}
+                </h2>
+                {canEdit ? (
+                  <PullRequestEditButton
+                    aria-label={gt("Edit title")}
+                    onClick={() => {
+                      setTitleDraft(detail.title);
+                      setEditing("title");
+                    }}
+                  />
+                ) : null}
+              </PullRequestDetailTitleRow>
+            )}
+          </div>
 
           <PullRequestMetaLine className="mt-2 min-h-5 text-xs text-muted-foreground">
             <PullRequestActorLabel actor={detail.author} />
@@ -798,7 +943,7 @@ export function IssueDetailPanel({
             environmentId={environmentId}
             item={{
               subject: detail.url,
-              issue: { ...reference, host: reference.host ?? detail.host },
+              issue: hostedReference,
             }}
           />
 

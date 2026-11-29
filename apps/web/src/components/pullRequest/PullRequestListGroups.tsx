@@ -1,10 +1,12 @@
 import type { EnvironmentId, PullRequestAction } from "@t3tools/contracts";
 import { EyeIcon, LayersIcon, PenLineIcon, UsersIcon, type LucideIcon } from "lucide-react";
-import { useMessages } from "gt-react";
-import { useDeferredValue, type RefCallback } from "react";
+import { T, useMessages } from "gt-react";
+import { useDeferredValue, type ElementType, type ReactNode, type RefCallback } from "react";
 
 import { cn } from "~/lib/utils";
+import { Button } from "../ui/button";
 import { Separator } from "../ui/separator";
+import { Spinner } from "../ui/spinner";
 import {
   pullRequestEntryKey,
   scorePullRequestMatch,
@@ -37,21 +39,68 @@ function firstPaintGroups<Group extends { entries: ReadonlyArray<unknown> }>(
   });
 }
 
-function PullRequestGroupHeader({
-  group,
+/** A list section's header on the Pull requests and Issues pages: icon, label, row count and rule. */
+export function ListGroupHeader({
+  icon: Icon,
+  label,
+  detail,
   count,
 }: {
-  group: { key: string; label: string };
+  icon: ElementType<{ className?: string; "aria-hidden"?: boolean }>;
+  label: string;
+  /** Secondary text after the label, such as the host a tracker group reads. */
+  detail?: string | undefined;
   count: number;
 }) {
-  const resolve = useMessages();
-  const Icon = GROUP_ICONS[group.key] ?? LayersIcon;
   return (
     <div className="flex items-center gap-2 px-3 pb-1 text-xs font-medium text-muted-foreground/70">
       <Icon aria-hidden className="size-3.5 shrink-0" />
-      <h2 className="shrink-0">{resolve(group.label)}</h2>
+      <h2 className="shrink-0">{label}</h2>
+      {detail ? <span className="min-w-0 truncate font-normal">{detail}</span> : null}
       <span className="shrink-0 tabular-nums text-muted-foreground/50">{count}</span>
       <Separator className="min-w-2 flex-1" />
+    </div>
+  );
+}
+
+/** The foot of a list page's rows: a spinner while more load, otherwise its button or note. */
+export function ListLoadMoreFooter({
+  loading,
+  loadingLabel,
+  children,
+}: {
+  loading: boolean;
+  loadingLabel: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex justify-center py-3 text-xs text-muted-foreground">
+      {loading ? (
+        <span className="flex items-center gap-2">
+          <Spinner aria-hidden size="sm" />
+          {loadingLabel}
+        </span>
+      ) : (
+        children
+      )}
+    </div>
+  );
+}
+
+/** Says some reads failed while the rows that did load stay listed above it. */
+export function ListFailureBanner({
+  children,
+  onRetry,
+}: {
+  children: ReactNode;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
+      <span>{children}</span>
+      <Button size="xs" variant="outline" onClick={onRetry}>
+        <T>Retry</T>
+      </Button>
     </div>
   );
 }
@@ -93,6 +142,7 @@ export function PullRequestListGroups({
 }) {
   // Every row mounts tooltips and actions; painting a first screenful before the rest keeps
   // opening the page from blocking on the whole list.
+  const resolve = useMessages();
   const shownGroups = useDeferredValue(groups, firstPaintGroups(groups));
   const counts = new Map(groups.map((group) => [group.key, group.entries.length]));
   return (
@@ -101,8 +151,9 @@ export function PullRequestListGroups({
         {shownGroups.map((group) => (
           <div key={group.key} className="space-y-0.5">
             {group.label ? (
-              <PullRequestGroupHeader
-                group={group}
+              <ListGroupHeader
+                icon={GROUP_ICONS[group.key] ?? LayersIcon}
+                label={resolve(group.label)}
                 count={counts.get(group.key) ?? group.entries.length}
               />
             ) : null}

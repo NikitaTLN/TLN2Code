@@ -27,7 +27,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { Branch, msg, T, useGT, useMessages } from "gt-react";
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 
 import { useOpenLink } from "~/browser/useOpenLink";
 import { m } from "~/i18n/messages";
@@ -63,6 +63,85 @@ import { useInlineActionConfirm } from "./useInlineActionConfirm";
 
 import { changeRequestTermKind } from "./changeRequestTerm";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+
+/** The header's overflow button; it spins while the item refreshes. */
+export function DetailActionsMenuTrigger({
+  label,
+  refreshing,
+}: {
+  label: string;
+  refreshing: boolean;
+}) {
+  return (
+    <SharedTooltipTrigger
+      render={
+        <MenuTrigger render={<Button aria-label={label} size="icon-xs" variant="ghost-muted" />}>
+          {refreshing ? (
+            <RefreshIcon refreshing size="md" />
+          ) : (
+            <MoreHorizontalIcon className="size-4" />
+          )}
+        </MenuTrigger>
+      }
+      label={label}
+    />
+  );
+}
+
+export function DetailRefreshMenuItem({
+  refreshing,
+  onRefresh,
+}: {
+  refreshing: boolean;
+  onRefresh: () => void;
+}) {
+  return (
+    <MenuItem disabled={refreshing} onClick={onRefresh}>
+      <RefreshIcon size="sm" refreshing={refreshing} />
+      <T context="verb, menu item">Refresh</T>
+    </MenuItem>
+  );
+}
+
+/** Open on the host, copy the link, copy the key: the same items for pull requests and issues. */
+export function DetailLinkActions({
+  url,
+  threadRef,
+  openOnHostText,
+  copyLink,
+  copyKey,
+  copyKeyLabel,
+}: {
+  url: string;
+  threadRef: ScopedThreadRef | null;
+  openOnHostText: string;
+  copyLink: () => void;
+  copyKey: () => void;
+  copyKeyLabel: ReactNode;
+}) {
+  const openLink = useOpenLink(threadRef);
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  return (
+    <>
+      <MenuItem onClick={(event) => void openLink(url, { event }).catch(console.error)}>
+        <ArrowUpRightIcon className="size-3.5" />
+        {openOnHostText}
+      </MenuItem>
+      <MenuItem onClick={copyLink}>
+        <LinkIcon className="size-3.5" />
+        <T>Copy link</T>
+        <MenuShortcut>{shortcutLabelForCommand(keybindings, "thread.copyReference")}</MenuShortcut>
+      </MenuItem>
+      <MenuItem onClick={copyKey}>
+        <CopyIcon className="size-3.5" />
+        {copyKeyLabel}
+        <MenuShortcut>
+          {shortcutLabelForCommand(keybindings, "pullRequest.copyNumber")}
+        </MenuShortcut>
+      </MenuItem>
+    </>
+  );
+}
 
 /** Everything else the reader can do with the pull request, behind the header's overflow button. */
 export function PullRequestActionsMenu({
@@ -165,9 +244,7 @@ export function PullRequestActionsMenu({
   copyReference: (value: string, failureTitle: string) => void;
 }) {
   const gt = useGT();
-  const openLink = useOpenLink(threadRef);
   const resolve = useMessages();
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const inlineConfirm = useInlineActionConfirm(pullRequestKey);
   const actionPending = pendingAction !== null;
   const maintainerEditsHintId = useId();
@@ -213,34 +290,7 @@ export function PullRequestActionsMenu({
   };
   return (
     <Menu>
-      <SharedTooltipTrigger
-        render={
-          <MenuTrigger
-            render={
-              <Button
-                aria-label={
-                  refreshing
-                    ? gt(
-                        "Refreshing {term, select, mr {merge request} cr {change request} other {pull request}}",
-                        { term: changeRequestTermKind(terminology) },
-                      )
-                    : gt(
-                        "More {term, select, mr {merge request} cr {change request} other {pull request}} actions",
-                        { term: changeRequestTermKind(terminology) },
-                      )
-                }
-                size="icon-xs"
-                variant="ghost-muted"
-              />
-            }
-          >
-            {refreshing ? (
-              <RefreshIcon refreshing size="md" />
-            ) : (
-              <MoreHorizontalIcon className="size-4" />
-            )}
-          </MenuTrigger>
-        }
+      <DetailActionsMenuTrigger
         label={
           refreshing
             ? gt(
@@ -252,6 +302,7 @@ export function PullRequestActionsMenu({
                 { term: changeRequestTermKind(terminology) },
               )
         }
+        refreshing={refreshing}
       />
       <MenuPopup align="end" side="bottom">
         <PullRequestThreadLinks
@@ -262,10 +313,7 @@ export function PullRequestActionsMenu({
           threadRef={linkThreadRef}
           onPickerOpenChange={onThreadPickerOpenChange}
         />
-        <MenuItem disabled={refreshing} onClick={() => void refreshFromHost()}>
-          <RefreshIcon size="sm" refreshing={refreshing} />
-          <T context="verb, menu item">Refresh</T>
-        </MenuItem>
+        <DetailRefreshMenuItem refreshing={refreshing} onRefresh={() => void refreshFromHost()} />
         <MenuItem disabled={handoff !== null} onClick={askAboutPullRequest}>
           <MessageCircleQuestionIcon className="mt-1 size-3.5 shrink-0 self-start" />
           <span className="flex min-w-0 flex-col">
@@ -437,12 +485,11 @@ export function PullRequestActionsMenu({
             ) : null}
           </>
         ) : null}
-        <MenuItem onClick={(event) => void openLink(detail.url, { event }).catch(console.error)}>
-          <ArrowUpRightIcon className="size-3.5" />
-          {openOnHostText}
-        </MenuItem>
-        <MenuItem
-          onClick={() =>
+        <DetailLinkActions
+          url={detail.url}
+          threadRef={threadRef}
+          openOnHostText={openOnHostText}
+          copyLink={() =>
             copyReference(
               detail.url,
               resolve(
@@ -452,15 +499,7 @@ export function PullRequestActionsMenu({
               ),
             )
           }
-        >
-          <LinkIcon className="size-3.5" />
-          <T>Copy link</T>
-          <MenuShortcut>
-            {shortcutLabelForCommand(keybindings, "thread.copyReference")}
-          </MenuShortcut>
-        </MenuItem>
-        <MenuItem
-          onClick={() =>
+          copyKey={() =>
             copyReference(
               `#${reference.number}`,
               resolve(
@@ -471,19 +510,16 @@ export function PullRequestActionsMenu({
               ),
             )
           }
-        >
-          <CopyIcon className="size-3.5" />
-          <T>
-            Copy{" "}
-            <Branch branch={changeRequestTermKind(terminology)} mr="MR" cr="change request">
-              PR
-            </Branch>{" "}
-            number
-          </T>
-          <MenuShortcut>
-            {shortcutLabelForCommand(keybindings, "pullRequest.copyNumber")}
-          </MenuShortcut>
-        </MenuItem>
+          copyKeyLabel={
+            <T>
+              Copy{" "}
+              <Branch branch={changeRequestTermKind(terminology)} mr="MR" cr="change request">
+                PR
+              </Branch>{" "}
+              number
+            </T>
+          }
+        />
         {detail.state === "open" && can("close") ? (
           <>
             <MenuSeparator />

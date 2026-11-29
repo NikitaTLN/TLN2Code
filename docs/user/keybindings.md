@@ -25,16 +25,21 @@ Configure whether `Enter` sends or requires `mod+Enter` in **Settings → Chat �
 
 In the model picker, use `Left`/`Shift+Tab` to move to the provider list, `Right` to return to search or move into effort levels, and `Up`/`Down`/`Enter` to select.
 
-## Copy pull request and thread references
+## Pull requests and Issues pages
 
-- `mod+shift+c`: Copies the open PR's URL (or copies a thread chip link when no PR is open).
-- `mod+shift+k`: Copies the open PR's `#number`.
+These work the same on both list pages:
 
-Remap under **Copy Link or Thread** and **Copy Number** in **Settings → Keybindings**.
+- `mod+shift+c`: Copies the open PR's or issue's URL (or copies a thread chip link when nothing is open).
+- `mod+shift+k`: Copies the open PR's `#number` or the open issue's key.
+- `mod+alt+e`: Maximizes or restores the detail panel.
+- `Esc`: Leaves the page when no dialog or other action is using it.
+
+Remap under **Copy Link or Thread**, **Copy Number**, and **Toggle Maximized** in **Settings → Keybindings**.
 
 ## Find
 
 - **Current thread** (`chat.find`, default `mod+f` outside terminals/previews): Searches all messages and plans in the thread (requires an up-to-date server). Use `Enter` / `Shift+Enter` to step through matches and `Esc` to close.
+- **Pull requests and Issues lists** (`mod+f` on either page): Focuses the list search. Not configurable.
 - **Diffs** (`mod+f` inside a diff or PR Code tab): Searches all loaded files in the diff, unfolding matching files. Not configurable. Very large uncommitted diffs only search files loaded so far.
 - **Browser page** (`preview.find`, default `mod+f` in a desktop browser tab): Searches the open page. If a page handles `mod+f` itself, use the browser's **⋮** menu. Not supported in web clients or streamed browser tabs.
 

@@ -85,6 +85,9 @@ describe("IssuesPage shortcuts", () => {
 
     expect(panelSurfaces()).toEqual([]);
     expect(state.navigate).toHaveBeenCalledOnce();
-    expect(state.navigate).toHaveBeenCalledWith({ search: { who: "all", status: "open" } });
+    expect(state.navigate).toHaveBeenCalledWith({
+      search: { who: "all", status: "open" },
+      replace: true,
+    });
   });
 });
