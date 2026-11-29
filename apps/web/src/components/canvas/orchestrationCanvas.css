@@ -21,6 +21,19 @@
   );
 }
 
+/* Keep the graph on a dark stage when the surrounding workspace uses light chrome. */
+:root:not(.dark) [data-canvas-viewport] {
+  color-scheme: dark;
+  --background: var(--color-slate-950);
+  --contrast-foreground: var(--color-slate-100);
+  --contrast-muted-foreground: var(--color-slate-400);
+  --success-foreground: var(--color-emerald-300);
+  --warning-foreground: var(--color-amber-300);
+  --info-foreground: var(--color-blue-300);
+  --error-foreground: var(--color-red-300);
+  color: var(--contrast-foreground);
+}
+
 [data-canvas-viewport][data-dragging] {
   cursor: grabbing;
 }

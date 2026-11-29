@@ -161,30 +161,32 @@ export function OrchestrationCanvasPage() {
   );
   if (search.project && search.env && !explicitProject) {
     return (
-      <SidebarInset className="flex h-dvh items-center justify-center gap-3">
-        <p role="status">{projectSnapshotsReady ? gt("Unavailable") : gt("Loading…")}</p>
-        {projects.length > 0 && (
-          <Menu>
-            <MenuTrigger render={<Button variant="outline" />}>
-              {gt("Select a project")}
-            </MenuTrigger>
-            <MenuPopup>
-              {projects.map((entry) => (
-                <MenuItem
-                  key={`${entry.environmentId}\u0000${entry.id}`}
-                  onClick={() =>
-                    void navigate({
-                      to: "/canvas",
-                      search: { env: entry.environmentId, project: entry.id },
-                    })
-                  }
-                >
-                  {entry.title}
-                </MenuItem>
-              ))}
-            </MenuPopup>
-          </Menu>
-        )}
+      <SidebarInset className="h-dvh">
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p role="status">{projectSnapshotsReady ? gt("Unavailable") : gt("Loading…")}</p>
+          {projects.length > 0 && (
+            <Menu>
+              <MenuTrigger render={<Button variant="outline" />}>
+                {gt("Select a project")}
+              </MenuTrigger>
+              <MenuPopup>
+                {projects.map((entry) => (
+                  <MenuItem
+                    key={`${entry.environmentId}\u0000${entry.id}`}
+                    onClick={() =>
+                      void navigate({
+                        to: "/canvas",
+                        search: { env: entry.environmentId, project: entry.id },
+                      })
+                    }
+                  >
+                    {entry.title}
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
+          )}
+        </div>
       </SidebarInset>
     );
   }
@@ -517,17 +519,17 @@ function CanvasWorkspace({
                   ))}
                 </CanvasVoiceProvider>
               </div>
+              {graph.roots.length === 0 ? (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 pb-40 text-center">
+                  <p className="text-sm font-medium text-foreground">
+                    <T>No agents are active in this project</T>
+                  </p>
+                  <p className="max-w-sm text-sm text-muted-foreground">
+                    <T>Describe the work below to start one. Its agents appear here as they run.</T>
+                  </p>
+                </div>
+              ) : null}
             </div>
-            {graph.roots.length === 0 ? (
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 pb-40 text-center">
-                <p className="text-sm font-medium text-foreground">
-                  <T>No agents are active in this project</T>
-                </p>
-                <p className="max-w-sm text-sm text-muted-foreground">
-                  <T>Describe the work below to start one. Its agents appear here as they run.</T>
-                </p>
-              </div>
-            ) : null}
             <OrchestratorCommandBar
               project={project}
               orchestrator={
