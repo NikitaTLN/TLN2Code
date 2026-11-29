@@ -900,6 +900,8 @@ export const CANVAS_LABEL_GEOMETRY = {
 
 export type CanvasLabelSide = "below" | "above" | "left" | "right";
 
+export type CanvasPoint = { readonly x: number; readonly y: number };
+
 export interface CanvasLayoutNode {
   readonly key: string;
   readonly x: number;
@@ -964,10 +966,8 @@ export function canvasLabelRect(
   }
 }
 
-type Point = { readonly x: number; readonly y: number };
-
 /** Liang-Barsky clip: whether the segment from `a` to `b` crosses the box. */
-export function segmentCrossesRect(a: Point, b: Point, rect: CanvasBounds): boolean {
+export function segmentCrossesRect(a: CanvasPoint, b: CanvasPoint, rect: CanvasBounds): boolean {
   let start = 0;
   let end = 1;
   const dx = b.x - a.x;
@@ -1113,9 +1113,11 @@ function layoutTree(
 }
 
 /** Puts the angle seam above a node, in the fan's gap, so a moving spoke turns the short way. */
-function spokeAngle(dx: number, dy: number): number {
+export function canvasSpoke(from: CanvasPoint, to: CanvasPoint) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
   const degrees = (Math.atan2(dy, dx) * 180) / Math.PI;
-  return degrees <= -90 ? degrees + 360 : degrees;
+  return { angle: degrees <= -90 ? degrees + 360 : degrees, length: Math.hypot(dx, dy) };
 }
 
 const LABEL_SIDES: ReadonlyArray<{
@@ -1131,8 +1133,8 @@ const LABEL_SIDES: ReadonlyArray<{
 
 interface PlacedNode {
   readonly key: string;
-  readonly point: Point;
-  readonly parent: Point | null;
+  readonly point: CanvasPoint;
+  readonly parent: CanvasPoint | null;
   readonly size: { readonly radius: number; readonly width: number; readonly height: number };
 }
 
@@ -1207,11 +1209,15 @@ function boundsOf(rects: Iterable<CanvasBounds>): CanvasBounds {
 
 /**
  * Places the focused tree at the origin and the other roots on a ring around it. Positions depend
- * only on the shape of the graph, never on status, so a node holds still while its agent works.
+ * on the shape of the graph and the user's placements, so a node holds still while its agent works.
  */
 export function layoutCanvasGraph(
   graph: CanvasGraph,
-  options: { readonly focusKey: string | null; readonly collapsed: ReadonlySet<string> },
+  options: {
+    readonly focusKey: string | null;
+    readonly collapsed: ReadonlySet<string>;
+    readonly positions?: Readonly<Record<string, CanvasPoint>>;
+  },
 ): CanvasLayout {
   const focusKey =
     options.focusKey !== null && graph.roots.includes(options.focusKey)
@@ -1243,15 +1249,19 @@ export function layoutCanvasGraph(
   const meta = new Map<string, Omit<CanvasLayoutNode, "label">>();
   for (const [root, tree] of trees) {
     const origin = origins.get(root)!;
+    const positionOf = (key: string, point: CanvasPoint) =>
+      options.positions?.[key] ?? { x: origin.x + point.x, y: origin.y + point.y };
     for (const [key, point] of tree.points) {
       const node = graph.nodes.get(key)!;
-      const parent = node.parentKey === null ? undefined : tree.points.get(node.parentKey);
-      const absolute = { x: origin.x + point.x, y: origin.y + point.y };
+      const { parentKey } = node;
+      const parentPoint = parentKey === null ? undefined : tree.points.get(parentKey);
+      const parent = parentKey !== null && parentPoint ? positionOf(parentKey, parentPoint) : null;
+      const absolute = positionOf(key, point);
       const focused = key === focusKey;
       placed.push({
         key,
         point: absolute,
-        parent: parent ? { x: origin.x + parent.x, y: origin.y + parent.y } : null,
+        parent,
         size: {
           radius: focused
             ? CANVAS_LABEL_GEOMETRY.glyphRadius.focus
@@ -1264,12 +1274,7 @@ export function layoutCanvasGraph(
         key,
         ...absolute,
         depth: point.depth,
-        spoke: parent
-          ? {
-              angle: spokeAngle(point.x - parent.x, point.y - parent.y),
-              length: Math.hypot(point.x - parent.x, point.y - parent.y),
-            }
-          : null,
+        spoke: parent === null ? null : canvasSpoke(parent, absolute),
         collapsed: options.collapsed.has(key),
       });
     }

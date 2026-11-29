@@ -461,6 +461,35 @@ describe("layoutCanvasGraph", () => {
     expect(layout.nodes.has(keyOf("other-a-child"))).toBe(true);
   });
 
+  it("uses saved world positions for bounds and edges through folding and refocusing", () => {
+    const leadKey = keyOf("lead");
+    const childKey = keyOf("child-00");
+    const otherKey = keyOf("other-a");
+    const positions = { [leadKey]: { x: -600, y: -500 }, [childKey]: { x: -600, y: -800 } };
+    const graph = graphOf(wide, leadKey);
+    const layout = layoutCanvasGraph(graph, { focusKey: leadKey, collapsed: new Set(), positions });
+    expect(layout.nodes.get(leadKey)).toMatchObject(positions[leadKey]!);
+    expect(layout.nodes.get(childKey)).toMatchObject({
+      ...positions[childKey],
+      spoke: { angle: 270, length: 300 },
+    });
+    expect(layout.focusBounds.minY).toBeLessThan(-800);
+
+    const folded = layoutCanvasGraph(graph, {
+      focusKey: otherKey,
+      collapsed: new Set([leadKey]),
+      positions,
+    });
+    expect(folded.nodes.has(childKey)).toBe(false);
+    expect(folded.nodes.get(leadKey)).toMatchObject(positions[leadKey]!);
+    const unfolded = layoutCanvasGraph(graph, {
+      focusKey: otherKey,
+      collapsed: new Set(),
+      positions,
+    });
+    expect(unfolded.nodes.get(childKey)).toMatchObject(positions[childKey]!);
+  });
+
   const lead = shell("lead", { status: "running", commandedAt: "2026-01-01T00:00:00.000Z" });
   const child = (index: number, status: RunStatus = "running", updatedAt?: string) =>
     shell(`child-${index}`, {

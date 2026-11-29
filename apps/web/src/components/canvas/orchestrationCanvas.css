@@ -34,7 +34,9 @@
   color: var(--contrast-foreground);
 }
 
-[data-canvas-viewport][data-dragging] {
+[data-canvas-viewport][data-dragging],
+[data-canvas-viewport][data-canvas-node-dragging],
+[data-canvas-node-dragging] [data-canvas-drag-handle] {
   cursor: grabbing;
 }
 
@@ -74,7 +76,15 @@
   top: 0;
   left: 0;
   transform: translate(var(--x), var(--y));
-  transition: transform var(--canvas-glide);
+  transition: transform var(--canvas-placement-glide);
+}
+
+:is([data-canvas-tree], [data-canvas-branch]) {
+  --canvas-placement-glide: var(--canvas-glide);
+}
+
+[data-canvas-repositioning] {
+  --canvas-placement-glide: 0ms;
 }
 
 /*
@@ -116,7 +126,7 @@
   top: 0;
   left: 0;
   transform: rotate(var(--angle));
-  transition: transform var(--canvas-glide);
+  transition: transform var(--canvas-placement-glide);
 }
 
 [data-canvas-branch][data-live="true"] {
@@ -138,7 +148,7 @@
   background: linear-gradient(to right, transparent 26px, var(--spoke) 64px);
   transform-origin: 0 50%;
   transition:
-    width var(--canvas-glide),
+    width var(--canvas-placement-glide),
     background 400ms ease-out;
 }
 
@@ -146,14 +156,14 @@
 [data-canvas-spoke]::after {
   position: absolute;
   top: 50%;
-  left: calc(var(--radius) - var(--halo) - 17px);
+  left: max(0px, calc(var(--radius) - var(--halo) - 17px));
   border-top: 4px solid transparent;
   border-bottom: 4px solid transparent;
   border-left: 7px solid var(--spoke-arrow);
   content: "";
   transform: translateY(-50%);
   transition:
-    left var(--canvas-glide),
+    left var(--canvas-placement-glide),
     border-left-color 400ms ease-out;
 }
 
@@ -161,8 +171,11 @@
   position: absolute;
   top: 0;
   left: 0;
-  transform: translateX(var(--radius)) rotate(calc(var(--angle) * -1)) scale(1);
-  transition: transform var(--canvas-glide);
+  translate: var(--radius) 0;
+  rotate: calc(var(--angle) * -1);
+  transition:
+    translate var(--canvas-placement-glide),
+    rotate var(--canvas-placement-glide);
 }
 
 [data-canvas-node] {
@@ -211,6 +224,20 @@
     left var(--canvas-glide),
     width var(--canvas-glide),
     height var(--canvas-glide);
+}
+
+[data-canvas-drag-key] {
+  rotate: var(--drag-tilt, none);
+  transition: rotate 260ms cubic-bezier(0.2, 0.85, 0.35, 1.25);
+}
+
+[data-canvas-moving] {
+  transition: rotate 115ms ease-out;
+}
+
+[data-canvas-drag-handle] {
+  cursor: grab;
+  user-select: none;
 }
 
 [data-canvas-node]:is(
@@ -466,6 +493,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  [data-canvas-drag-key] {
+    rotate: none;
+  }
+
   [data-canvas-viewport],
   [data-canvas-viewport] * {
     transition-duration: 0ms !important;
