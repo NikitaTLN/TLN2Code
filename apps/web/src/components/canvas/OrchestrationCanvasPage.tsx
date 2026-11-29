@@ -12,13 +12,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 
 import { isElectron } from "~/env";
+import { cn } from "~/lib/utils";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { deriveProviderEntriesByEnvironment } from "~/providerInstances";
-import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   useAllEnvironmentShellsBootstrapped,
   useProjects,
@@ -28,7 +29,6 @@ import {
 } from "~/state/entities";
 import { useEnvironmentIdentities } from "~/state/environments";
 import { environmentPresentations } from "~/state/presentation";
-import { environmentThreadShells } from "~/state/threads";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { NoProjectsHero } from "../NoProjectsHero";
@@ -41,7 +41,16 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button, InlineButton } from "../ui/button";
-import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuTrigger } from "../ui/menu";
+import {
+  Menu,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuItemDetail,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "../ui/menu";
 import { SidebarInset } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AgentInspector } from "./AgentInspector";
@@ -50,21 +59,27 @@ import {
   CANVAS_STATE_TEXT_CLASS,
   CanvasBranch,
   CanvasNodeIdentity,
+  CanvasVoiceContext,
+  CanvasZoomReadout,
+  type CanvasProviderEntries,
   type CanvasSceneModel,
+  type CanvasVoiceCue,
 } from "./CanvasScene";
-import { createActivityTicker, playCanvasSignals } from "./canvasSignals";
-import { OrchestratorCommandBar } from "./OrchestratorCommandBar";
+import { playCanvasSignals } from "./canvasSignals";
+import { OrchestratorCommandBar, type CommandBarVoice } from "./OrchestratorCommandBar";
 import "./orchestrationCanvas.css";
 import {
   buildCanvasGraph,
+  canvasAttentionTargets,
   diffCanvasSignals,
+  filterCanvasShells,
+  groupCanvasRoster,
   layoutCanvasGraph,
   resolveCollapsedKeys,
   selectDefaultCanvasProject,
-  type CanvasBounds,
   type CanvasGraph,
 } from "./orchestrationGraph.logic";
-import { useCanvasCamera } from "./useCanvasCamera";
+import { useCanvasCamera, type CanvasFrame } from "./useCanvasCamera";
 
 export interface CanvasSearch {
   readonly env?: string;
@@ -96,6 +111,38 @@ const canvasProviderEntriesAtom = Atom.make((get) => {
   );
 }).pipe(Atom.withLabel("web-canvas-provider-entries"));
 
+/** What the halo and caption show; it changes with each partial transcript, outside page state. */
+function createVoiceCueStore() {
+  let cue: CanvasVoiceCue | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot: () => cue,
+    set: (next: CanvasVoiceCue | null) => {
+      if (next?.recording === cue?.recording && next?.preview === cue?.preview) return;
+      cue = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+type VoiceCueStore = ReturnType<typeof createVoiceCueStore>;
+
+/** Re-renders only the voice consumers; the scene passed as children stays as it was. */
+function CanvasVoiceProvider({
+  store,
+  children,
+}: {
+  readonly store: VoiceCueStore;
+  readonly children: ReactNode;
+}) {
+  const cue = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return <CanvasVoiceContext value={cue}>{children}</CanvasVoiceContext>;
+}
+
 export function OrchestrationCanvasPage() {
   const search = useSearch({ from: "/_chat/canvas" });
   const shells = useQuietThreadShells();
@@ -119,7 +166,7 @@ export function OrchestrationCanvasPage() {
       key={`${project.environmentId}\u0000${project.id}`}
       project={project}
       projects={projects}
-      requestedFocus={search.focus ?? null}
+      search={search}
     />
   );
 }
@@ -127,76 +174,90 @@ export function OrchestrationCanvasPage() {
 function CanvasWorkspace({
   project,
   projects,
-  requestedFocus,
+  search,
 }: {
   readonly project: EnvironmentProject;
   readonly projects: ReadonlyArray<EnvironmentProject>;
-  readonly requestedFocus: string | null;
+  readonly search: CanvasSearch;
 }) {
   const gt = useGT();
-  const m = useMessages();
   const navigate = useNavigate();
-  const shells = useQuietThreadShells();
+  const allShells = useQuietThreadShells();
   const entries = useAtomValue(canvasProviderEntriesAtom);
   const environments = useEnvironmentIdentities();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [foldOverrides, setFoldOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
-  const { viewportRef, worldRef, zoomPercent, frame, zoomBy, viewportHandlers } = useCanvasCamera({
-    onBackgroundClick: () => setSelectedKey(null),
-  });
+  const [voiceCues] = useState(createVoiceCueStore);
+  const { viewportRef, worldRef, gridRef, zoom, frame, zoomBy, centerOn, viewportHandlers } =
+    useCanvasCamera({ onBackgroundClick: () => setSelectedKey(null) });
 
   const projectRef = { environmentId: project.environmentId, projectId: project.id };
-  const requestedKey =
-    requestedFocus === null
+  const shells = filterCanvasShells(allShells, projectRef);
+  const requestedRef: ScopedThreadRef | null =
+    search.focus === undefined
       ? null
-      : threadKey({
-          environmentId: project.environmentId,
-          threadId: ThreadId.make(requestedFocus),
-        });
-  const shellGraph = buildCanvasGraph({
+      : { environmentId: project.environmentId, threadId: ThreadId.make(search.focus) };
+  const requestedKey = requestedRef === null ? null : threadKey(requestedRef);
+  const projection = useQuietThreadProjection(requestedRef)?.projection ?? null;
+  const graph = buildCanvasGraph({
     shells,
     project: projectRef,
     focusKey: requestedKey,
-    focusRecords: null,
+    focus:
+      projection === null
+        ? null
+        : {
+            subagents: projection.subagents,
+            messages: projection.messages,
+            visibleTurnItems: projection.visibleTurnItems,
+          },
   });
-  const focusKey =
-    requestedKey !== null && shellGraph.roster.includes(requestedKey)
-      ? requestedKey
-      : (shellGraph.roster[0] ?? null);
+  const { focusKey } = graph;
   const focusRef = focusKey === null ? null : parseThreadKey(focusKey);
   const focusShell = useQuietThreadShell(focusRef);
-  const focusRecords = useQuietThreadProjection(focusRef)?.projection.subagents ?? null;
-  const graph =
-    focusRecords === null
-      ? shellGraph
-      : buildCanvasGraph({ shells, project: projectRef, focusKey, focusRecords });
-  const layout = layoutCanvasGraph(graph, {
-    focusKey,
-    collapsed: resolveCollapsedKeys(graph, focusKey, foldOverrides),
-  });
+  const collapsed = resolveCollapsedKeys(graph, focusKey, foldOverrides);
+  const layout = layoutCanvasGraph(graph, { focusKey, collapsed });
 
   const focusOn = (key: string) => {
     const ref = parseThreadKey(key);
     void navigate({
       to: "/canvas",
       search: { env: project.environmentId, project: project.id, focus: ref.threadId },
-      replace: true,
     });
   };
   const openThread = (ref: ScopedThreadRef) =>
     void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
 
-  // One view is a project, an orchestrator, and whether its records have loaded. A graph from
-  // another view is never compared, so switching views plays no signals.
-  const view = `${focusKey ?? ""}\u0000${focusRecords !== null}`;
-  const previous = useRef<{ readonly view: string; readonly graph: CanvasGraph } | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- plays the execution events between two committed graphs as one-shot DOM animations
+  const focusThreadId = focusRef?.threadId ?? null;
+  const pinned =
+    search.env === project.environmentId &&
+    search.project === project.id &&
+    (focusThreadId === null || search.focus === focusThreadId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the view the canvas resolved into the URL, so a newer thread never takes the centre by itself
   useEffect(() => {
+    if (pinned) return;
+    void navigate({
+      to: "/canvas",
+      search: {
+        env: project.environmentId,
+        project: project.id,
+        ...(focusThreadId === null ? {} : { focus: focusThreadId }),
+      },
+      replace: true,
+    });
+  }, [pinned, navigate, project.environmentId, project.id, focusThreadId]);
+
+  // One view is a project, an orchestrator, and whether its structure has loaded. A graph from
+  // another view is never compared, so switching views plays no signals.
+  const loaded = focusKey !== null && focusKey === requestedKey && projection !== null;
+  const view = `${focusKey ?? ""}\u0000${loaded}`;
+  const lastSnapshot = useRef<{ readonly view: string; readonly graph: CanvasGraph } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- plays the execution events between two committed graphs as one-shot DOM animations, before paint so a spawned node never flashes in at full size
+  useLayoutEffect(() => {
     const world = worldRef.current;
-    const before = previous.current;
-    previous.current = { view, graph };
-    if (!world || before === null) return;
-    if (before.view !== view) return;
+    const before = lastSnapshot.current;
+    lastSnapshot.current = { view, graph };
+    if (!world || before === null || before.view !== view || before.graph === graph) return;
     const visibleKey = (key: string): string | null => {
       let current: string | null = key;
       while (current !== null && !layout.nodes.has(current)) {
@@ -205,50 +266,103 @@ function CanvasWorkspace({
       return current;
     };
     playCanvasSignals(world, diffCanvasSignals(before.graph, graph), visibleKey);
-  }, [worldRef, graph, layout, view]);
+  }, [worldRef, lastSnapshot, graph, layout, view]);
 
-  const loaded = focusKey === null || focusRecords !== null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- arms the grow-in transition one frame after the first complete scene is painted, so loading does not animate
-  useEffect(() => {
-    const world = worldRef.current;
-    if (!loaded || !world) return;
-    const frame = requestAnimationFrame(() => {
-      world.dataset.live = "true";
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [loaded, worldRef]);
-
+  const selected = selectedKey === null ? null : (graph.nodes.get(selectedKey) ?? null);
+  const inspectorOpen = selected !== null;
   const { bounds, focusBounds } = layout;
-  const framedFocus = useRef<string | null | undefined>(undefined);
+  const framed = useRef<{ readonly focus: string | null; readonly inspector: boolean } | null>(
+    null,
+  );
   const frameScene = useEffectEvent(
-    (all: CanvasBounds, focus: CanvasBounds, key: string | null) => {
-      const first = framedFocus.current === undefined;
-      const refocused = framedFocus.current !== key;
-      framedFocus.current = key;
-      frame({ all, focus }, { force: refocused, glide: !first });
+    (target: CanvasFrame, key: string | null, inspector: boolean) => {
+      const first = framed.current === null;
+      const refocused = first || framed.current?.focus !== key;
+      framed.current = { focus: key, inspector };
+      frame(target, { force: refocused, glide: !first });
     },
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- frames the scene in the viewport, whose size only the DOM knows, before the first paint
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- frames the scene in the viewport, whose size only the DOM knows, before the first paint and whenever the scene's extent or the inspector changes
   useLayoutEffect(() => {
-    frameScene(bounds, focusBounds, focusKey);
-  }, [bounds, focusBounds, focusKey]);
+    frameScene(
+      {
+        all: { minX: bounds.minX, minY: bounds.minY, maxX: bounds.maxX, maxY: bounds.maxY },
+        focus: {
+          minX: focusBounds.minX,
+          minY: focusBounds.minY,
+          maxX: focusBounds.maxX,
+          maxY: focusBounds.maxY,
+        },
+      },
+      focusKey,
+      inspectorOpen,
+    );
+  }, [
+    bounds.minX,
+    bounds.minY,
+    bounds.maxX,
+    bounds.maxY,
+    focusBounds.minX,
+    focusBounds.minY,
+    focusBounds.maxX,
+    focusBounds.maxY,
+    focusKey,
+    inspectorOpen,
+  ]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ripples working nodes on streamed thread updates without rendering the canvas for each one
-  useEffect(() => {
-    const tick = createActivityTicker(() => worldRef.current);
-    const read = (threads: ReadonlyArray<(typeof shells)[number]>) =>
-      tick(
-        threads.map(
-          (thread) =>
-            [
-              threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-              thread.updatedAt,
-            ] as const,
-        ),
-      );
-    read(appAtomRegistry.get(environmentThreadShells.threadShellsAtom));
-    return appAtomRegistry.subscribe(environmentThreadShells.threadShellsAtom, read);
-  }, [worldRef]);
+  // A node the user asked to see, centred once the render that unfolded it has committed.
+  const centerRequest = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- centres a requested node only after its unfolded position is laid out, and after the inspector's refit
+  useLayoutEffect(() => {
+    const key = centerRequest.current;
+    if (key === null) return;
+    centerRequest.current = null;
+    const place = layout.nodes.get(key);
+    if (place) centerOn(place);
+  });
+
+  const attention = canvasAttentionTargets(graph);
+  const showNextWaiting = () => {
+    const current = selectedKey === null ? -1 : attention.indexOf(selectedKey);
+    const key = attention[(current + 1) % attention.length];
+    if (key === undefined) return;
+    if (!graph.nodes.has(key)) {
+      setSelectedKey(key);
+      focusOn(key);
+      return;
+    }
+    const folded: string[] = [];
+    for (
+      let parent = graph.nodes.get(key)?.parentKey ?? null;
+      parent !== null;
+      parent = graph.nodes.get(parent)?.parentKey ?? null
+    ) {
+      if (collapsed.has(parent)) folded.push(parent);
+    }
+    const place = layout.nodes.get(key);
+    if (key === selectedKey && folded.length === 0) {
+      if (place) centerOn(place);
+      return;
+    }
+    centerRequest.current = key;
+    setSelectedKey(key);
+    if (folded.length > 0) {
+      setFoldOverrides((overrides) => {
+        const next = new Map(overrides);
+        for (const parent of folded) next.set(parent, false);
+        return next;
+      });
+    }
+  };
+
+  const onVoiceChange = (voice: CommandBarVoice | null) => {
+    const toOrchestrator = voice !== null && voice.target === "orchestrator";
+    const recording = toOrchestrator && voice.phase === "recording";
+    voiceCues.set(toOrchestrator ? { recording, preview: voice.preview } : null);
+    worldRef.current
+      ?.querySelector<HTMLElement>("[data-canvas-voice-halo]")
+      ?.style.setProperty("--canvas-voice-level", recording ? String(voice.level) : "0");
+  };
 
   const scene: CanvasSceneModel = {
     graph,
@@ -258,13 +372,12 @@ function CanvasWorkspace({
     entries,
     onSelect: setSelectedKey,
     onFocus: focusOn,
-    onToggleFold: (key, collapsed) =>
-      setFoldOverrides((current) => new Map(current).set(key, collapsed)),
+    onToggleFold: (key, fold) => setFoldOverrides((current) => new Map(current).set(key, fold)),
   };
-  const selected = selectedKey === null ? null : (graph.nodes.get(selectedKey) ?? null);
   const multipleEnvironments = new Set(projects.map((entry) => entry.environmentId)).size > 1;
   const environmentLabel = (environmentId: string) =>
     environments.find((environment) => environment.environmentId === environmentId)?.label;
+  const focusNode = focusKey === null ? undefined : graph.nodes.get(focusKey);
 
   return (
     <SidebarInset
@@ -300,7 +413,6 @@ function CanvasWorkspace({
                         void navigate({
                           to: "/canvas",
                           search: { env: entry.environmentId, project: entry.id },
-                          replace: true,
                         })
                       }
                     >
@@ -319,38 +431,26 @@ function CanvasWorkspace({
             className="flex items-center gap-1 [-webkit-app-region:no-drag]"
             data-workspace-titlebar-controls
           >
+            {attention.length > 0 ? (
+              <Button variant="warning-outline" size="sm" onClick={showNextWaiting}>
+                {gt("{count, plural, one {{count} needs you} other {{count} need you}}", {
+                  count: attention.length,
+                  $context: "agents waiting on the user's approval or answer",
+                })}
+              </Button>
+            ) : null}
             {graph.roster.length > 0 ? (
-              <Menu>
-                <MenuTrigger render={<Button variant="ghost" size="sm" />}>
-                  <UsersIcon aria-hidden />
-                  <T>Agents</T>
-                  <span className="text-muted-foreground tabular-nums">{graph.roster.length}</span>
-                </MenuTrigger>
-                <MenuPopup align="end">
-                  {graph.roster.map((key) => {
-                    const shell = shellGraph.nodes.get(key) ?? graph.nodes.get(key);
-                    if (!shell) return null;
-                    return (
-                      <MenuItem key={key} onClick={() => focusOn(key)}>
-                        <CanvasNodeIdentity node={shell} entries={entries} />
-                        <span className="max-w-64 truncate">{shell.title}</span>
-                        <MenuItemDetail>
-                          <span className={CANVAS_STATE_TEXT_CLASS[shell.state]}>
-                            {m(CANVAS_STATE_LABELS[shell.state])}
-                          </span>
-                        </MenuItemDetail>
-                      </MenuItem>
-                    );
-                  })}
-                </MenuPopup>
-              </Menu>
+              <CanvasRosterMenu
+                graph={graph}
+                focusKey={focusKey}
+                entries={entries}
+                onFocus={focusOn}
+              />
             ) : null}
             <CanvasControl label={gt("Zoom out")} onClick={() => zoomBy(1 / 1.25)}>
               <MinusIcon aria-hidden />
             </CanvasControl>
-            <span className="w-10 text-center text-xs text-muted-foreground tabular-nums">
-              {gt("{percent}%", { percent: zoomPercent })}
-            </span>
+            <CanvasZoomReadout zoom={zoom} />
             <CanvasControl label={gt("Zoom in")} onClick={() => zoomBy(1.25)}>
               <PlusIcon aria-hidden />
             </CanvasControl>
@@ -375,10 +475,13 @@ function CanvasWorkspace({
               onPointerUp={viewportHandlers.onPointerUp}
               onPointerCancel={viewportHandlers.onPointerCancel}
             >
+              <div ref={gridRef} data-canvas-grid aria-hidden />
               <div ref={worldRef} data-canvas-world>
-                {graph.roots.map((root) => (
-                  <CanvasBranch key={root} nodeKey={root} scene={scene} />
-                ))}
+                <CanvasVoiceProvider store={voiceCues}>
+                  {graph.roots.map((root) => (
+                    <CanvasBranch key={root} nodeKey={root} scene={scene} />
+                  ))}
+                </CanvasVoiceProvider>
               </div>
             </div>
             {graph.roots.length === 0 ? (
@@ -394,16 +497,18 @@ function CanvasWorkspace({
             <OrchestratorCommandBar
               project={project}
               orchestrator={
-                focusRef !== null && focusShell !== null
+                focusRef !== null && focusShell !== null && focusNode !== undefined
                   ? {
                       ref: focusRef,
                       title: focusShell.title,
                       runtimeMode: focusShell.runtimeMode,
                       interactionMode: focusShell.interactionMode,
+                      status: focusNode.state,
+                      hasPendingApprovals: focusShell.hasPendingApprovals,
                     }
                   : null
               }
-              voiceTargetRef={viewportRef}
+              onVoiceChange={onVoiceChange}
               onLaunched={(ref) => focusOn(threadKey(ref))}
             />
           </div>
@@ -421,6 +526,74 @@ function CanvasWorkspace({
         </div>
       </div>
     </SidebarInset>
+  );
+}
+
+/** Every thread in play, by what it needs from the user; picking one centres the canvas on it. */
+function CanvasRosterMenu({
+  graph,
+  focusKey,
+  entries,
+  onFocus,
+}: {
+  readonly graph: CanvasGraph;
+  readonly focusKey: string | null;
+  readonly entries: CanvasProviderEntries;
+  readonly onFocus: (key: string) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const groups = groupCanvasRoster(graph);
+  const count = groups.needsYou.length > 0 ? groups.needsYou.length : groups.running.length;
+  const sections = [
+    { id: "needs-you", label: gt("Needs you"), keys: groups.needsYou },
+    { id: "running", label: gt("Running"), keys: groups.running },
+    { id: "recent", label: gt("Recent"), keys: groups.recent },
+  ].filter((section) => section.keys.length > 0);
+  return (
+    <Menu>
+      <MenuTrigger render={<Button variant="ghost" size="sm" />}>
+        <UsersIcon aria-hidden />
+        <T context="the menu of every orchestrating thread on the canvas">Threads</T>
+        {count > 0 ? (
+          <span
+            className={cn(
+              "tabular-nums",
+              groups.needsYou.length > 0 ? "text-warning-foreground" : "text-info-foreground",
+            )}
+          >
+            {count}
+          </span>
+        ) : null}
+      </MenuTrigger>
+      <MenuPopup align="end">
+        {sections.map((section, position) => (
+          <MenuGroup key={section.id}>
+            {position > 0 ? <MenuSeparator /> : null}
+            <MenuGroupLabel>{section.label}</MenuGroupLabel>
+            {section.keys.map((key) => {
+              const node = graph.rosterNodes.get(key);
+              if (!node) return null;
+              return (
+                <MenuItem key={key} onClick={() => onFocus(key)}>
+                  <CanvasNodeIdentity node={node} entries={entries} />
+                  <span
+                    className={cn("max-w-64 truncate", key === focusKey ? "font-medium" : null)}
+                  >
+                    {node.title}
+                  </span>
+                  <MenuItemDetail>
+                    <span className={CANVAS_STATE_TEXT_CLASS[node.state]}>
+                      {m(CANVAS_STATE_LABELS[node.state])}
+                    </span>
+                  </MenuItemDetail>
+                </MenuItem>
+              );
+            })}
+          </MenuGroup>
+        ))}
+      </MenuPopup>
+    </Menu>
   );
 }
 

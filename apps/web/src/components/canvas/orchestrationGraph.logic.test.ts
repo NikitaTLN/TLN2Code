@@ -6,16 +6,23 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  CANVAS_NODE_BOX,
+  CANVAS_LABEL_GEOMETRY,
   buildCanvasGraph,
+  canvasAttentionTargets,
+  canvasLabelRect,
   diffCanvasSignals,
+  filterCanvasShells,
+  groupCanvasRoster,
   layoutCanvasGraph,
   resolveCollapsedKeys,
+  segmentCrossesRect,
+  type CanvasFocusStructure,
   type CanvasSubagentRecord,
   type CanvasThreadShell,
 } from "./orchestrationGraph.logic";
@@ -77,7 +84,7 @@ function shell(
             activeRunId: null,
             providerInstanceId: instanceId,
             providerName: null,
-            lastError: null,
+            lastError: status === "failed" ? "provider crashed" : null,
             updatedAt: createdAt,
           },
     latestUserMessageAt: options.messagedAt ?? options.commandedAt ?? null,
@@ -112,29 +119,42 @@ function record(
     status: "completed",
     result: `${id} result`,
     startedAt: null,
+    completedAt: null,
     updatedAt: DateTime.makeUnsafe(at ?? "2026-01-02T00:00:00.000Z"),
     ...overrides,
   };
 }
 
+const structure = (options: Partial<CanvasFocusStructure> = {}): CanvasFocusStructure => ({
+  subagents: [],
+  messages: [],
+  visibleTurnItems: [],
+  ...options,
+});
+
 const graphOf = (
   shells: ReadonlyArray<CanvasThreadShell>,
   focusKey: string | null = null,
-  focusRecords: ReadonlyArray<CanvasSubagentRecord> | null = null,
-) => buildCanvasGraph({ shells, project, focusKey, focusRecords });
+  focus: CanvasFocusStructure | null = null,
+) => buildCanvasGraph({ shells, project, focusKey, focus });
 
 describe("buildCanvasGraph", () => {
-  it("builds each root's hierarchy and keeps only its most recent finished agents", () => {
-    const finished = Array.from({ length: 10 }, (_, index) =>
-      shell(`done-${index}`, {
+  it("folds work finished before the current request into one stub and keeps the rest", () => {
+    const earlier = Array.from({ length: 10 }, (_, index) =>
+      shell(`old-${index}`, {
         parent: "lead",
         status: "completed",
         updatedAt: `2026-01-02T00:0${index}:00.000Z`,
       }),
     );
     const graph = graphOf([
-      shell("lead", { status: "running", commandedAt: "2026-01-02T00:00:00.000Z" }),
-      ...finished,
+      shell("lead", { status: "running", commandedAt: "2026-01-02T01:00:00.000Z" }),
+      ...earlier,
+      shell("fresh", {
+        parent: "lead",
+        status: "completed",
+        updatedAt: "2026-01-02T02:00:00.000Z",
+      }),
       shell("live-child", { parent: "lead", status: "running" }),
       shell("grandchild", { parent: "live-child", status: "running" }),
       shell("settled", { overrides: { settledOverride: "settled" } }),
@@ -152,9 +172,16 @@ describe("buildCanvasGraph", () => {
       shell("elsewhere", { overrides: { projectId: ProjectId.make("project-2") } }),
     ]);
 
+    const stubKey = `earlier\u0000${keyOf("lead")}`;
     expect(graph.roots).toEqual([keyOf("lead")]);
-    expect(new Set(graph.children.get(keyOf("lead")))).toEqual(
-      new Set([keyOf("live-child"), ...finished.slice(2).map((thread) => keyOf(thread.id))]),
+    expect(graph.children.get(keyOf("lead"))).toEqual([
+      keyOf("fresh"),
+      keyOf("live-child"),
+      stubKey,
+    ]);
+    expect(graph.nodes.get(stubKey)).toMatchObject({ kind: "earlier", hiddenCount: 10 });
+    expect(new Set(graph.children.get(stubKey))).toEqual(
+      new Set(earlier.map((thread) => keyOf(thread.id))),
     );
     expect(graph.children.get(keyOf("live-child"))).toEqual([keyOf("grandchild")]);
     expect(graph.nodes.get(keyOf("live-child"))).toMatchObject({
@@ -162,22 +189,37 @@ describe("buildCanvasGraph", () => {
       state: "working",
       parentKey: keyOf("lead"),
     });
+    expect(resolveCollapsedKeys(graph, keyOf("lead"), new Map()).has(stubKey)).toBe(true);
   });
 
   it("attaches a task run in a linked environment to the thread that delegated it", () => {
     const remoteEnvironment = EnvironmentId.make("env-remote");
-    const graph = graphOf([
-      shell("lead", { status: "running" }),
-      shell("remote-task", {
+    const remote = (id: string, from: string, fromEnvironment = environmentId) =>
+      shell(id, {
         status: "running",
         overrides: {
           environmentId: remoteEnvironment,
           projectId: ProjectId.make("remote-project"),
-          delegatedFrom: { environmentId, threadId: ThreadId.make("lead"), title: "lead" },
+          delegatedFrom: {
+            environmentId: fromEnvironment,
+            threadId: ThreadId.make(from),
+            title: from,
+          },
         },
-      }),
-    ]);
+      });
+    const shells = filterCanvasShells(
+      [
+        shell("other-lead", { overrides: { projectId: ProjectId.make("project-2") } }),
+        remote("other-task", "other-lead"),
+        remote("onward-task", "remote-task", remoteEnvironment),
+        remote("remote-task", "lead"),
+        shell("lead", { status: "running" }),
+      ],
+      project,
+    );
+    const graph = graphOf(shells);
 
+    expect(shells.map((thread) => thread.id)).toEqual(["lead", "remote-task", "onward-task"]);
     expect(graph.children.get(keyOf("lead"))).toEqual([keyOf("remote-task", remoteEnvironment)]);
     expect(graph.nodes.get(keyOf("remote-task", remoteEnvironment))?.kind).toBe("remote");
   });
@@ -191,64 +233,110 @@ describe("buildCanvasGraph", () => {
         shell("native-thread", { parent: "lead" }),
       ],
       keyOf("lead"),
-      [
-        record("task-live", { childThreadId: ThreadId.make("child-thread"), status: "running" }),
-        record("task-native", { childThreadId: ThreadId.make("native-thread") }),
-        record("task-done", { childThreadId: ThreadId.make("gone-thread") }),
-        record("flow", {
-          status: "running",
-          workflow: {
-            phases: [],
-            agents: [
-              { index: 0, label: "review", state: "completed" as const, result: "ok" },
-              { index: 1, label: "verify", state: "running" as const },
-            ],
-          },
-        }),
-      ],
+      structure({
+        subagents: [
+          record("task-live", { childThreadId: ThreadId.make("child-thread"), status: "running" }),
+          record("task-native", { childThreadId: ThreadId.make("native-thread") }),
+          record("task-done", { childThreadId: ThreadId.make("gone-thread") }),
+          record("task-failed", { status: "failed", result: "boom\nstack" }),
+          record("flow", {
+            status: "running",
+            workflow: {
+              phases: [],
+              agents: [
+                { index: 0, label: "review", state: "completed" as const, result: "ok" },
+                { index: 1, label: "verify", state: "running" as const, startedAt: 0 },
+              ],
+            },
+          }),
+        ],
+      }),
     );
 
     const flowKey = [...graph.nodes.values()].find((node) => node.kind === "workflow")!.key;
-    expect(graph.children.get(keyOf("lead"))).toHaveLength(4);
+    expect(graph.children.get(keyOf("lead"))).toHaveLength(5);
     expect(graph.nodes.get(keyOf("native-thread"))?.state).toBe("done");
     expect(graph.nodes.get(keyOf("child-thread"))).toMatchObject({
       state: "working",
       task: "do task-live",
+      startedAt: "2026-01-01T00:00:00.000Z",
     });
     expect(graph.nodes.get(keyOf("gone-thread"))).toMatchObject({
       state: "done",
       result: "task-done result",
       threadRef: { environmentId, threadId: "gone-thread" },
     });
-    expect((graph.children.get(flowKey) ?? []).map((key) => graph.nodes.get(key)?.state)).toEqual([
-      "done",
-      "working",
+    expect([...graph.nodes.values()].find((node) => node.title === "do task-failed")).toMatchObject(
+      { state: "failed", error: "boom\nstack" },
+    );
+    expect(
+      (graph.children.get(flowKey) ?? []).map((key) => {
+        const node = graph.nodes.get(key);
+        return [node?.state, node?.startedAt];
+      }),
+    ).toEqual([
+      ["done", null],
+      ["working", "1970-01-01T00:00:00.000Z"],
     ]);
+
+    // A structure loaded for a root that is not in play never lands on the fallback focus.
+    const fallback = graphOf(
+      [lead, shell("child-thread", { parent: "lead", status: "running" })],
+      keyOf("gone"),
+      structure({ subagents: [record("task-failed", { status: "failed" })] }),
+    );
+    expect(fallback.focusKey).toBe(keyOf("lead"));
+    expect(fallback.children.get(keyOf("lead"))).toEqual([keyOf("child-thread")]);
   });
 
-  it("orders the roster by the user's latest request and keeps root placement stable", () => {
+  it("shows only live satellites but lists every root, grouped by what it needs", () => {
     const graph = graphOf([
       shell("first", { createdAt: "2026-01-01T00:00:00.000Z" }),
       shell("second", {
         createdAt: "2026-01-02T00:00:00.000Z",
         commandedAt: "2026-01-05T00:00:00.000Z",
       }),
+      shell("busy", { status: "running", createdAt: "2026-01-03T00:00:00.000Z" }),
+      shell("asking", { status: "completed", createdAt: "2026-01-04T00:00:00.000Z" }),
+      shell("asking-child", {
+        parent: "asking",
+        status: "running",
+        overrides: { hasPendingApprovals: true },
+      }),
     ]);
 
-    expect(graph.roster).toEqual([keyOf("second"), keyOf("first")]);
-    expect(graph.roots).toEqual([keyOf("first"), keyOf("second")]);
+    expect(graph.roster).toEqual([keyOf("second"), keyOf("asking"), keyOf("busy"), keyOf("first")]);
+    expect(graph.roots).toEqual([keyOf("second"), keyOf("busy"), keyOf("asking")]);
+    expect(graph.rosterNodes.get(keyOf("first"))?.state).toBe("idle");
+    expect(groupCanvasRoster(graph)).toEqual({
+      needsYou: [keyOf("asking")],
+      running: [keyOf("busy")],
+      recent: [keyOf("second"), keyOf("first")],
+    });
+    expect(canvasAttentionTargets(graph)).toEqual([keyOf("asking-child")]);
   });
 });
 
+const BOX = { halfWidth: 78, height: 84 };
 function boxesOverlap(a: { x: number; y: number }, b: { x: number; y: number }) {
-  return Math.abs(a.x - b.x) < CANVAS_NODE_BOX.halfWidth * 1.7 && Math.abs(a.y - b.y) < 84;
+  return Math.abs(a.x - b.x) < BOX.halfWidth * 1.7 && Math.abs(a.y - b.y) < BOX.height;
 }
+
+const positions = (layout: ReturnType<typeof layoutCanvasGraph>, keys: ReadonlyArray<string>) =>
+  keys.map((key) => {
+    const node = layout.nodes.get(key);
+    return node === undefined ? null : { x: node.x, y: node.y };
+  });
 
 describe("layoutCanvasGraph", () => {
   const wide = [
     shell("lead", { status: "running" }),
     ...Array.from({ length: 14 }, (_, index) =>
-      shell(`child-${String(index).padStart(2, "0")}`, { parent: "lead", status: "running" }),
+      shell(`child-${String(index).padStart(2, "0")}`, {
+        parent: "lead",
+        status: "running",
+        createdAt: `2026-01-01T00:${String(index).padStart(2, "0")}:00.000Z`,
+      }),
     ),
     ...Array.from({ length: 5 }, (_, index) =>
       shell(`deep-${index}`, { parent: "child-03", status: "running" }),
@@ -259,15 +347,23 @@ describe("layoutCanvasGraph", () => {
     shell("other-b", { createdAt: "2026-01-04T00:00:00.000Z" }),
   ];
 
+  const shapes = () => {
+    const lead = graphOf(wide, keyOf("lead"));
+    const other = graphOf(wide, keyOf("other-a"));
+    return [
+      {
+        graph: lead,
+        focusKey: keyOf("lead"),
+        collapsed: resolveCollapsedKeys(lead, keyOf("lead"), new Map()),
+      },
+      { graph: lead, focusKey: keyOf("lead"), collapsed: new Set<string>() },
+      { graph: other, focusKey: keyOf("other-a"), collapsed: new Set<string>() },
+    ];
+  };
+
   it("never overlaps nodes, with satellites expanded or collapsed", () => {
-    const graph = graphOf(wide, keyOf("lead"));
-    for (const collapsed of [
-      resolveCollapsedKeys(graph, keyOf("lead"), new Map()),
-      new Set<string>(),
-    ]) {
-      const placed = [
-        ...layoutCanvasGraph(graph, { focusKey: keyOf("lead"), collapsed }).nodes.values(),
-      ];
+    for (const { graph, focusKey, collapsed } of shapes().slice(0, 2)) {
+      const placed = [...layoutCanvasGraph(graph, { focusKey, collapsed }).nodes.values()];
       expect(placed.length).toBeGreaterThan(20);
       const collisions = placed.flatMap((a, index) =>
         placed
@@ -276,6 +372,33 @@ describe("layoutCanvasGraph", () => {
           .map((b) => [a.key, b.key]),
       );
       expect(collisions).toEqual([]);
+    }
+  });
+
+  it("never puts a label across a spoke", () => {
+    for (const { graph, focusKey, collapsed } of shapes()) {
+      const layout = layoutCanvasGraph(graph, { focusKey, collapsed });
+      const placed = [...layout.nodes.values()];
+      const spokes = placed.flatMap((node) => {
+        const parentKey = graph.nodes.get(node.key)?.parentKey;
+        const parent = parentKey == null ? undefined : layout.nodes.get(parentKey);
+        return parent ? [{ key: node.key, from: parent, to: node }] : [];
+      });
+      const crossings = placed.flatMap((node) => {
+        const focused = node.key === focusKey;
+        const kind = graph.nodes.get(node.key)!.kind;
+        const rect = canvasLabelRect(node, node.label, {
+          radius: focused
+            ? CANVAS_LABEL_GEOMETRY.glyphRadius.focus
+            : CANVAS_LABEL_GEOMETRY.glyphRadius[kind],
+          width: focused ? CANVAS_LABEL_GEOMETRY.focusWidth : CANVAS_LABEL_GEOMETRY.width,
+          height: focused ? CANVAS_LABEL_GEOMETRY.focusHeight : CANVAS_LABEL_GEOMETRY.height,
+        });
+        return spokes
+          .filter((spoke) => segmentCrossesRect(spoke.from, spoke.to, rect))
+          .map((spoke) => [node.key, spoke.key]);
+      });
+      expect(crossings).toEqual([]);
     }
   });
 
@@ -310,6 +433,62 @@ describe("layoutCanvasGraph", () => {
     expect(layout.nodes.has(keyOf("child-00"))).toBe(false);
     expect(layout.nodes.has(keyOf("other-a-child"))).toBe(true);
   });
+
+  const lead = shell("lead", { status: "running", commandedAt: "2026-01-01T00:00:00.000Z" });
+  const child = (index: number, status: RunStatus = "running", updatedAt?: string) =>
+    shell(`child-${index}`, {
+      parent: "lead",
+      status,
+      createdAt: `2026-01-01T00:0${index}:00.000Z`,
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+    });
+  const placedKeys = (count: number) =>
+    Array.from({ length: count }, (_, index) => keyOf(`child-${index}`));
+  const layoutOf = (shells: ReadonlyArray<CanvasThreadShell>) =>
+    layoutCanvasGraph(graphOf(shells, keyOf("lead")), {
+      focusKey: keyOf("lead"),
+      collapsed: new Set(),
+    });
+
+  it("moves nobody when a ninth child finishes", () => {
+    const finished = Array.from({ length: 8 }, (_, index) =>
+      child(index, "completed", "2026-01-01T01:00:00.000Z"),
+    );
+    const before = layoutOf([lead, ...finished, child(8)]);
+    const after = layoutOf([lead, ...finished, child(8, "completed", "2026-01-01T02:00:00.000Z")]);
+    expect([...after.nodes.values()]).toEqual([...before.nodes.values()]);
+  });
+
+  it("moves no sibling when a child spawns within a tier, or grows on the other side", () => {
+    const three = [lead, child(0), child(1), child(2)];
+    const before = layoutOf(three);
+    const spawned = layoutOf([...three, child(3)]);
+    expect(positions(spawned, placedKeys(3))).toEqual(positions(before, placedKeys(3)));
+
+    // child-1 sits on the minus side and child-2 on the plus side; child-1 growing leaves child-2.
+    const grown = layoutOf([
+      ...three,
+      shell("grand", { parent: "child-1", status: "running" }),
+      shell("grand-2", { parent: "child-1", status: "running" }),
+    ]);
+    expect(positions(grown, [keyOf("child-0"), keyOf("child-2")])).toEqual(
+      positions(before, [keyOf("child-0"), keyOf("child-2")]),
+    );
+  });
+
+  it("adds a satellite that starts work without moving the focused tree", () => {
+    const tree = [lead, child(0), child(1)];
+    const idle = shell("other", { createdAt: "2026-01-02T00:00:00.000Z" });
+    const before = layoutOf([...tree, idle]);
+    const after = layoutOf([
+      ...tree,
+      shell("other", { status: "running", createdAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    expect(before.nodes.has(keyOf("other"))).toBe(false);
+    expect(after.nodes.has(keyOf("other"))).toBe(true);
+    const focused = [keyOf("lead"), ...placedKeys(2)];
+    expect(positions(after, focused)).toEqual(positions(before, focused));
+  });
 });
 
 describe("diffCanvasSignals", () => {
@@ -325,32 +504,32 @@ describe("diffCanvasSignals", () => {
     expect(diffCanvasSignals(graphOf([lead]), graphOf([lead, finished]))).toEqual([]);
   });
 
-  it("turns a spawn, a parent message, a result and a new request into signals", () => {
+  it("turns a spawn, a result, a stop and a new request into signals", () => {
     const child = shell("child", { parent: "lead", status: "running" });
     const spawned = diffCanvasSignals(graphOf([lead]), graphOf([lead, child]));
-    expect(spawned).toEqual([{ type: "delegate", from: keyOf("lead"), to: keyOf("child") }]);
+    expect(spawned).toEqual([
+      { type: "spawn", from: keyOf("lead"), to: keyOf("child"), task: "child" },
+    ]);
 
-    const briefed = { ...child, latestUserMessageAt: "2026-01-02T00:01:00.000Z" };
-    expect(diffCanvasSignals(graphOf([lead, child]), graphOf([lead, briefed]))).toEqual([]);
-    const messaged = diffCanvasSignals(
-      graphOf([lead, briefed]),
-      graphOf([lead, { ...child, latestUserMessageAt: "2026-01-02T00:10:00.000Z" }]),
-    );
-    expect(messaged).toEqual([{ type: "delegate", from: keyOf("lead"), to: keyOf("child") }]);
+    const remessaged = { ...child, latestUserMessageAt: "2026-01-02T00:10:00.000Z" };
+    expect(diffCanvasSignals(graphOf([lead, child]), graphOf([lead, remessaged]))).toEqual([]);
 
-    const returned = diffCanvasSignals(
-      graphOf([lead, child]),
+    const finished = (status: RunStatus) =>
       graphOf([
         lead,
-        shell("child", {
-          parent: "lead",
-          status: "failed",
-          updatedAt: "2026-01-02T00:20:00.000Z",
-        }),
-      ]),
-    );
-    expect(returned).toEqual([
-      { type: "return", from: keyOf("child"), to: keyOf("lead"), failed: true },
+        shell("child", { parent: "lead", status, updatedAt: "2026-01-02T00:20:00.000Z" }),
+      ]);
+    expect(diffCanvasSignals(graphOf([lead, child]), finished("failed"))).toEqual([
+      {
+        type: "return",
+        from: keyOf("child"),
+        to: keyOf("lead"),
+        failed: true,
+        result: "provider crashed",
+      },
+    ]);
+    expect(diffCanvasSignals(graphOf([lead, child]), finished("interrupted"))).toEqual([
+      { type: "settle", key: keyOf("child"), tone: "stopped" },
     ]);
 
     const commanded = diffCanvasSignals(
@@ -359,7 +538,62 @@ describe("diffCanvasSignals", () => {
     );
     expect(commanded).toEqual([
       { type: "command", key: keyOf("lead") },
-      { type: "settle", key: keyOf("lead"), failed: false },
+      { type: "settle", key: keyOf("lead"), tone: "done" },
     ]);
+  });
+
+  it("plays a recorded report and send between the root and a child", () => {
+    const child = shell("child", { parent: "lead", status: "running" });
+    const sendItem = {
+      id: "item-1",
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "mcp__t3-code__t3_thread_send",
+      input: { threadId: "child", message: "keep going" },
+    } as unknown as OrchestrationV2TurnItem;
+    const before = graphOf([lead, child], keyOf("lead"), structure());
+    const after = graphOf(
+      [lead, child],
+      keyOf("lead"),
+      structure({
+        messages: [
+          { id: "m-user", role: "user" },
+          { id: "m-report", role: "user", senderThreadId: ThreadId.make("child") },
+        ],
+        visibleTurnItems: [{ item: sendItem }],
+      }),
+    );
+    expect(diffCanvasSignals(before, after)).toEqual([
+      { type: "report", from: keyOf("child"), to: keyOf("lead") },
+      { type: "send", from: keyOf("lead"), to: keyOf("child") },
+    ]);
+    expect(diffCanvasSignals(after, after)).toEqual([]);
+  });
+
+  it("plays nothing for nodes that appear from a fold or a refocus", () => {
+    const old = shell("old", {
+      parent: "lead",
+      status: "completed",
+      updatedAt: "2026-01-02T01:00:00.000Z",
+    });
+    const folded = diffCanvasSignals(
+      graphOf([lead, old], keyOf("lead")),
+      graphOf(
+        [{ ...lead, latestUserAuthoredMessageAt: "2026-01-03T00:00:00.000Z" }, old],
+        keyOf("lead"),
+      ),
+    );
+    expect(folded).toEqual([{ type: "command", key: keyOf("lead") }]);
+
+    // A satellite that starts work arrives with its running child; neither grows in.
+    const other = shell("other", { status: "completed" });
+    const otherChild = shell("other-child", { parent: "other", status: "running" });
+    expect(graphOf([lead, other, otherChild], keyOf("lead")).roots).toContain(keyOf("other"));
+    expect(
+      diffCanvasSignals(
+        graphOf([lead], keyOf("lead")),
+        graphOf([lead, other, otherChild], keyOf("lead")),
+      ),
+    ).toEqual([]);
   });
 });

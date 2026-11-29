@@ -1,5 +1,8 @@
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type {
+  EnvironmentThreadShell,
+  ThreadStructureTurnItem,
+} from "@t3tools/client-runtime/state/shell";
 import {
   isListedThreadLineage,
   type EnvironmentId,
@@ -9,8 +12,10 @@ import {
   type ProviderInstanceId,
   type ScopedProjectRef,
   type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as DateTime from "effect/DateTime";
 
 export type CanvasAgentState =
@@ -24,8 +29,14 @@ export type CanvasAgentState =
   | "stopped"
   | "idle";
 
-/** How a node relates to the agent that drives it. */
-export type CanvasNodeKind = "orchestrator" | "delegate" | "subagent" | "workflow" | "remote";
+/** How a node relates to the agent that drives it; `earlier` folds a parent's finished work. */
+export type CanvasNodeKind =
+  | "orchestrator"
+  | "delegate"
+  | "subagent"
+  | "workflow"
+  | "remote"
+  | "earlier";
 
 export type CanvasThreadShell = Pick<
   EnvironmentThreadShell,
@@ -69,8 +80,20 @@ export type CanvasSubagentRecord = Pick<
   | "workflow"
   | "result"
   | "startedAt"
+  | "completedAt"
   | "updatedAt"
 >;
+
+/** The focused root's loaded structure. */
+export interface CanvasFocusStructure {
+  readonly subagents: ReadonlyArray<CanvasSubagentRecord>;
+  readonly messages: ReadonlyArray<{
+    readonly id: string;
+    readonly role: string;
+    readonly senderThreadId?: ThreadId | undefined;
+  }>;
+  readonly visibleTurnItems: ReadonlyArray<{ readonly item: ThreadStructureTurnItem }>;
+}
 
 export interface CanvasNode {
   readonly key: string;
@@ -93,6 +116,18 @@ export interface CanvasNode {
   readonly commandMark: string | null;
   readonly order: string;
   readonly updatedAt: string;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly error: string | null;
+  /** Only on an `earlier` stub: how many finished agents it holds. */
+  readonly hiddenCount?: number;
+}
+
+export interface CanvasMessage {
+  readonly id: string;
+  readonly type: "report" | "send";
+  readonly from: string;
+  readonly to: string;
 }
 
 export interface CanvasGraph {
@@ -102,6 +137,15 @@ export interface CanvasGraph {
   readonly roots: ReadonlyArray<string>;
   /** Every root in play, most recently commanded first. */
   readonly roster: ReadonlyArray<string>;
+  /**
+   * Every root in play, shown or not. A root's state here includes its hierarchy: an approval or
+   * question below it, or work below a root that has itself settled.
+   */
+  readonly rosterNodes: ReadonlyMap<string, CanvasNode>;
+  /** Recorded messages between the focused root and its children. */
+  readonly messages: ReadonlyArray<CanvasMessage>;
+  /** The root the canvas centres on: the requested one when it is in play, else the latest. */
+  readonly focusKey: string | null;
 }
 
 const LIVE_STATES: ReadonlySet<CanvasAgentState> = new Set([
@@ -115,6 +159,10 @@ const ACTIVE_STATES: ReadonlySet<CanvasAgentState> = new Set(["working", "connec
 
 export function isLiveCanvasState(state: CanvasAgentState): boolean {
   return LIVE_STATES.has(state);
+}
+
+function needsUser(state: CanvasAgentState): boolean {
+  return state === "approval" || state === "input";
 }
 
 function canvasShellState(
@@ -172,14 +220,29 @@ function shellKey(shell: Pick<CanvasThreadShell, "environmentId" | "id">): strin
   return threadKey({ environmentId: shell.environmentId, threadId: shell.id });
 }
 
+function requestAt(shell: CanvasThreadShell): string | null {
+  return shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt;
+}
+
 function recencyOf(shell: CanvasThreadShell): string {
-  return shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt ?? shell.createdAt;
+  return requestAt(shell) ?? shell.createdAt;
 }
 
 function promptTitle(prompt: string): string {
   const line = prompt.trim().split("\n", 1)[0] ?? "";
   return line.length > 72 ? `${line.slice(0, 71).trimEnd()}…` : line;
 }
+
+function firstLine(text: string | null): string | null {
+  if (text === null) return null;
+  const line = promptTitle(text);
+  return line.length > 0 ? line : null;
+}
+
+const isoOrNull = (value: DateTime.Utc | null) =>
+  value === null ? null : DateTime.formatIso(value);
+const epochIso = (value: number | undefined) =>
+  value === undefined ? null : new Date(value).toISOString();
 
 interface ShellIndex {
   readonly byKey: ReadonlyMap<string, CanvasThreadShell>;
@@ -243,6 +306,9 @@ function shellNode(
     commandMark: shell.latestUserAuthoredMessageAt ?? null,
     order: shell.createdAt,
     updatedAt: shell.updatedAt,
+    startedAt: shell.latestRun?.startedAt ?? null,
+    completedAt: shell.latestRun?.completedAt ?? null,
+    error: shell.runtime?.lastError ?? null,
   };
 }
 
@@ -301,6 +367,8 @@ function mergeFocusRecords(
       childRef !== null ? threadKey(childRef) : `task\u0000${environmentId}\u0000${record.id}`;
     const existing = nodes.get(key);
     const model = record.executedModel ?? record.model;
+    const startedAt = isoOrNull(record.startedAt);
+    const completedAt = isoOrNull(record.completedAt);
     const coordinator: CanvasNode = existing
       ? {
           ...existing,
@@ -312,6 +380,9 @@ function mergeFocusRecords(
           task: record.prompt,
           result: record.result,
           progress: record.progress ?? null,
+          startedAt: startedAt ?? existing.startedAt,
+          completedAt: completedAt ?? existing.completedAt,
+          error: existing.error ?? (state === "failed" ? record.result : null),
         }
       : {
           key,
@@ -337,6 +408,9 @@ function mergeFocusRecords(
           commandMark: null,
           order: DateTime.formatIso(record.startedAt ?? record.updatedAt),
           updatedAt: DateTime.formatIso(record.updatedAt),
+          startedAt,
+          completedAt,
+          error: state === "failed" ? record.result : null,
         };
     nodes.set(key, coordinator);
     for (const agent of record.workflow?.agents ?? []) {
@@ -373,16 +447,23 @@ function mergeFocusRecords(
         commandMark: null,
         order: String(agent.index).padStart(6, "0"),
         updatedAt: known?.updatedAt ?? coordinator.updatedAt,
+        startedAt: epochIso(agent.startedAt) ?? known?.startedAt ?? null,
+        completedAt: epochIso(agent.completedAt) ?? known?.completedAt ?? null,
+        error: known?.error ?? (agent.state === "failed" ? (agent.result ?? null) : null),
       });
     }
   }
 }
 
-/** Finished agents kept beside each parent; a long thread's older work stays in the thread. */
-const CANVAS_MAX_SETTLED_CHILDREN = 8;
+/** Sorts after every timestamp and index, so the stub is its parent's last child. */
+const EARLIER_ORDER = "￿";
 
-/** Keeps every live branch and each parent's most recently finished agents, and drops the rest. */
-function pruneSettledWork(nodes: Map<string, CanvasNode>) {
+/**
+ * Moves each parent's settled children last updated before the root's current request under one
+ * collapsed stub. Live work and anything touched since the request stay where they are.
+ */
+function foldEarlierWork(nodes: Map<string, CanvasNode>, rootKey: string, cutoff: string | null) {
+  if (cutoff === null) return;
   const childrenOf = new Map<string, CanvasNode[]>();
   for (const node of nodes.values()) {
     if (node.parentKey === null) continue;
@@ -390,26 +471,113 @@ function pruneSettledWork(nodes: Map<string, CanvasNode>) {
     if (siblings) siblings.push(node);
     else childrenOf.set(node.parentKey, [node]);
   }
-  const liveBranch = new Map<string, boolean>();
-  const isLiveBranch = (node: CanvasNode): boolean => {
-    const known = liveBranch.get(node.key);
-    if (known !== undefined) return known;
-    liveBranch.set(node.key, false);
-    const live =
-      isLiveCanvasState(node.state) || (childrenOf.get(node.key) ?? []).some(isLiveBranch);
-    liveBranch.set(node.key, live);
-    return live;
+  const branches = new Map<string, { readonly live: boolean; readonly latest: string }>();
+  const branchOf = (node: CanvasNode): { readonly live: boolean; readonly latest: string } => {
+    const known = branches.get(node.key);
+    if (known) return known;
+    branches.set(node.key, { live: false, latest: node.updatedAt });
+    let live = isLiveCanvasState(node.state);
+    let latest = node.updatedAt;
+    for (const child of childrenOf.get(node.key) ?? []) {
+      const branch = branchOf(child);
+      live ||= branch.live;
+      if (branch.latest > latest) latest = branch.latest;
+    }
+    const result = { live, latest };
+    branches.set(node.key, result);
+    return result;
   };
-  const drop = (node: CanvasNode) => {
-    if (!nodes.delete(node.key)) return;
-    for (const child of childrenOf.get(node.key) ?? []) drop(child);
+  const visit = (parent: CanvasNode) => {
+    const hidden: CanvasNode[] = [];
+    for (const child of childrenOf.get(parent.key) ?? []) {
+      const branch = branchOf(child);
+      if (!branch.live && branch.latest < cutoff) hidden.push(child);
+      else visit(child);
+    }
+    if (hidden.length === 0) return;
+    const stubKey = `earlier\u0000${parent.key}`;
+    let latest = hidden[0]!.updatedAt;
+    for (const child of hidden) {
+      nodes.set(child.key, { ...child, parentKey: stubKey });
+      if (child.updatedAt > latest) latest = child.updatedAt;
+    }
+    nodes.set(stubKey, {
+      key: stubKey,
+      parentKey: parent.key,
+      kind: "earlier",
+      environmentId: parent.environmentId,
+      threadRef: null,
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback; the scene labels this kind itself
+      title: "Earlier work",
+      state: "idle",
+      providerInstanceId: null,
+      driver: null,
+      model: null,
+      task: null,
+      result: null,
+      progress: null,
+      messageMark: null,
+      commandMark: null,
+      order: EARLIER_ORDER,
+      updatedAt: latest,
+      startedAt: null,
+      completedAt: null,
+      error: null,
+      hiddenCount: hidden.length,
+    });
   };
-  for (const siblings of childrenOf.values()) {
-    const settled = siblings
-      .filter((node) => !isLiveBranch(node))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.key.localeCompare(b.key));
-    for (const node of settled.slice(CANVAS_MAX_SETTLED_CHILDREN)) drop(node);
+  const root = nodes.get(rootKey);
+  if (root) visit(root);
+}
+
+const T3_THREAD_SEND = "t3_thread_send";
+
+function sentThreadId(input: unknown): string | null {
+  if (typeof input !== "object" || input === null) return null;
+  const record = input as Readonly<Record<string, unknown>>;
+  // Historical Cursor items keep the MCP args envelope.
+  const args =
+    typeof record.toolName === "string" && typeof record.args === "object" && record.args !== null
+      ? (record.args as Readonly<Record<string, unknown>>)
+      : record;
+  return typeof args.threadId === "string" ? args.threadId : null;
+}
+
+/** Messages the focused root's projection records between it and one of its children. */
+function deriveCanvasMessages(
+  focus: CanvasFocusStructure,
+  nodes: ReadonlyMap<string, CanvasNode>,
+  rootKey: string,
+): ReadonlyArray<CanvasMessage> {
+  const stubKey = `earlier\u0000${rootKey}`;
+  const childByThread = new Map<string, string>();
+  for (const node of nodes.values()) {
+    if (node.threadRef === null) continue;
+    if (node.parentKey !== rootKey && node.parentKey !== stubKey) continue;
+    childByThread.set(node.threadRef.threadId, node.key);
   }
+  if (childByThread.size === 0) return [];
+  const messages: CanvasMessage[] = [];
+  for (const message of focus.messages) {
+    if (message.role !== "user" || message.senderThreadId === undefined) continue;
+    const child = childByThread.get(message.senderThreadId);
+    if (child !== undefined) {
+      messages.push({ id: `report:${message.id}`, type: "report", from: child, to: rootKey });
+    }
+  }
+  for (const { item } of focus.visibleTurnItems) {
+    if (item.type !== "dynamic_tool") continue;
+    if (item.status === "failed" || item.status === "cancelled" || item.status === "interrupted") {
+      continue;
+    }
+    if (resolveT3McpToolId(item.toolName) !== T3_THREAD_SEND) continue;
+    const target = sentThreadId(item.input);
+    const child = target === null ? undefined : childByThread.get(target);
+    if (child !== undefined) {
+      messages.push({ id: `send:${item.id}`, type: "send", from: rootKey, to: child });
+    }
+  }
+  return messages;
 }
 
 /**
@@ -435,15 +603,30 @@ export function selectDefaultCanvasProject<
 
 const CANVAS_MAX_SATELLITES = 8;
 
+/** A root as the roster shows it: an approval below it, or work below a settled root, counts. */
+function rosterNode(root: CanvasNode, hierarchy: ReadonlyMap<string, CanvasNode>): CanvasNode {
+  if (needsUser(root.state)) return root;
+  let state: CanvasAgentState = root.state;
+  for (const node of hierarchy.values()) {
+    if (node.state === "approval") return { ...root, state: "approval" };
+    if (node.state === "input") state = "input";
+    else if (state !== "input" && !isLiveCanvasState(state) && isLiveCanvasState(node.state)) {
+      state = "waiting";
+    }
+  }
+  return state === root.state ? root : { ...root, state };
+}
+
 export function buildCanvasGraph(input: {
   readonly shells: ReadonlyArray<CanvasThreadShell>;
   readonly project: ScopedProjectRef;
   readonly focusKey: string | null;
-  /** Subagent records of the focused root's thread detail, once it has loaded. */
-  readonly focusRecords: ReadonlyArray<CanvasSubagentRecord> | null;
+  /** The focused root's loaded structure, or null until it loads. */
+  readonly focus: CanvasFocusStructure | null;
 }): CanvasGraph {
   const index = indexShells(input.shells);
   const nodes = new Map<string, CanvasNode>();
+  const rosterNodes = new Map<string, CanvasNode>();
   const inPlay: Array<{ shell: CanvasThreadShell; live: boolean }> = [];
 
   for (const shell of index.byKey.values()) {
@@ -451,11 +634,11 @@ export function buildCanvasGraph(input: {
     const root = shellNode(shell, null, "orchestrator");
     const hierarchy = new Map<string, CanvasNode>();
     collectHierarchy(index, shell, hierarchy);
-    const live =
-      isLiveCanvasState(root.state) ||
-      [...hierarchy.values()].some((node) => isLiveCanvasState(node.state));
+    const summary = rosterNode(root, hierarchy);
+    const live = isLiveCanvasState(summary.state);
     if (shell.settledOverride === "settled" && !live && root.key !== input.focusKey) continue;
     inPlay.push({ shell, live });
+    rosterNodes.set(root.key, summary);
     nodes.set(root.key, root);
     for (const [key, node] of hierarchy) nodes.set(key, node);
   }
@@ -472,18 +655,16 @@ export function buildCanvasGraph(input: {
       : (roster[0] ?? null);
 
   const satellites = byRecency
-    .filter(({ shell }) => shellKey(shell) !== focusKey)
-    .sort((a, b) => Number(b.live) - Number(a.live))
+    .filter(({ shell, live }) => live && shellKey(shell) !== focusKey)
     .slice(0, CANVAS_MAX_SATELLITES);
-  const shown = new Set(satellites.map(({ shell }) => shellKey(shell)));
-  if (focusKey !== null) shown.add(focusKey);
-
+  const shown = new Map(satellites.map(({ shell }) => [shellKey(shell), shell] as const));
   const focusShell = focusKey === null ? undefined : index.byKey.get(focusKey);
-  if (focusShell && input.focusRecords !== null) {
-    mergeFocusRecords(nodes, focusShell, input.focusRecords);
-  }
+  if (focusKey !== null && focusShell) shown.set(focusKey, focusShell);
 
-  pruneSettledWork(nodes);
+  // The structure belongs to the requested root; a fallback focus must not borrow it.
+  const focus = focusKey === input.focusKey ? input.focus : null;
+  if (focusShell && focus !== null) mergeFocusRecords(nodes, focusShell, focus.subagents);
+  for (const [key, shell] of shown) foldEarlierWork(nodes, key, requestAt(shell));
 
   const reachable = new Map<string, CanvasNode>();
   const children = new Map<string, string[]>();
@@ -519,7 +700,85 @@ export function buildCanvasGraph(input: {
     )
     .map(({ shell }) => shellKey(shell));
 
-  return { nodes: reachable, children, roots, roster };
+  const messages =
+    focusKey !== null && focus !== null ? deriveCanvasMessages(focus, reachable, focusKey) : [];
+
+  return { nodes: reachable, children, roots, roster, rosterNodes, messages, focusKey };
+}
+
+/**
+ * The shells one project's canvas can show: its own threads, plus tasks delegated from them to
+ * linked environments (and anything those delegate onward).
+ */
+export function filterCanvasShells<Shell extends CanvasThreadShell>(
+  shells: ReadonlyArray<Shell>,
+  project: ScopedProjectRef,
+): ReadonlyArray<Shell> {
+  const kept = new Set<string>();
+  const result: Shell[] = [];
+  let remote: Shell[] = [];
+  for (const shell of shells) {
+    if (shell.environmentId === project.environmentId && shell.projectId === project.projectId) {
+      kept.add(shellKey(shell));
+      result.push(shell);
+    } else if (shell.delegatedFrom) {
+      remote.push(shell);
+    }
+  }
+  let grew = true;
+  while (grew && remote.length > 0) {
+    grew = false;
+    const waiting: Shell[] = [];
+    for (const shell of remote) {
+      if (kept.has(threadKey(shell.delegatedFrom!))) {
+        kept.add(shellKey(shell));
+        result.push(shell);
+        grew = true;
+      } else {
+        waiting.push(shell);
+      }
+    }
+    remote = waiting;
+  }
+  return result;
+}
+
+/**
+ * Everything waiting on the user, in roster order and then tree order. A root that needs the user
+ * but is not on the canvas stands for its own hierarchy.
+ */
+export function canvasAttentionTargets(graph: CanvasGraph): ReadonlyArray<string> {
+  const targets: string[] = [];
+  const walk = (key: string) => {
+    const node = graph.nodes.get(key);
+    if (node && needsUser(node.state)) targets.push(key);
+    for (const child of graph.children.get(key) ?? []) walk(child);
+  };
+  for (const key of groupCanvasRoster(graph).needsYou) {
+    const before = targets.length;
+    if (graph.nodes.has(key)) walk(key);
+    if (targets.length === before) targets.push(key);
+  }
+  return targets;
+}
+
+/** Roster keys, most recently commanded first within each group. */
+export function groupCanvasRoster(graph: CanvasGraph): {
+  readonly needsYou: ReadonlyArray<string>;
+  readonly running: ReadonlyArray<string>;
+  readonly recent: ReadonlyArray<string>;
+} {
+  const needsYou: string[] = [];
+  const running: string[] = [];
+  const recent: string[] = [];
+  for (const key of graph.roster) {
+    const node = graph.rosterNodes.get(key);
+    if (!node) continue;
+    if (needsUser(node.state)) needsYou.push(key);
+    else if (isLiveCanvasState(node.state)) running.push(key);
+    else recent.push(key);
+  }
+  return { needsYou, running, recent };
 }
 
 export interface CanvasHiddenSummary {
@@ -540,42 +799,76 @@ export function summarizeDescendants(graph: CanvasGraph, key: string): CanvasHid
     if (!node) continue;
     count += 1;
     live ||= ACTIVE_STATES.has(node.state);
-    needsAttention ||= node.state === "approval" || node.state === "input";
+    needsAttention ||= needsUser(node.state);
     stack.push(...(graph.children.get(current) ?? []));
   }
   return { count, live, needsAttention };
 }
 
-/** Roots other than the focused one start collapsed; `overrides` holds what the user toggled. */
+/**
+ * Roots other than the focused one and earlier-work stubs start collapsed; `overrides` holds what
+ * the user toggled.
+ */
 export function resolveCollapsedKeys(
   graph: CanvasGraph,
   focusKey: string | null,
   overrides: ReadonlyMap<string, boolean>,
 ): ReadonlySet<string> {
   const collapsed = new Set<string>();
-  for (const key of graph.nodes.keys()) {
+  for (const [key, node] of graph.nodes) {
     if ((graph.children.get(key)?.length ?? 0) === 0) continue;
-    const isSatelliteRoot = graph.nodes.get(key)?.parentKey === null && key !== focusKey;
-    if (overrides.get(key) ?? isSatelliteRoot) collapsed.add(key);
+    const foldedByDefault =
+      node.kind === "earlier" || (node.parentKey === null && key !== focusKey);
+    if (overrides.get(key) ?? foldedByDefault) collapsed.add(key);
   }
   return collapsed;
 }
 
 const TAU = Math.PI * 2;
+const DEGREE = Math.PI / 180;
 /** Arc length one leaf needs so neighbouring labels never touch. */
 const FOOTPRINT = 164;
 const MIN_RADIUS = 200;
 const RING_GAP = 176;
-const MAX_UNIT = 1.05;
 const SPREAD = 1.3;
 const TREE_GAP = 140;
 const LONE_EXTENT = 110;
 /**
- * Children fan out below their root and never close the circle, so a root's label sits above it
- * in the gap, clear of every spoke.
+ * Children fan out below their root and never close the circle, so the root's label sits above it
+ * in the gap. 230 degrees keeps the outermost spokes under the focused root's widest label.
  */
 const FAN_CENTER = Math.PI / 2;
-const FAN_ARC = (TAU * 5) / 6;
+const FAN_ARC = 230 * DEGREE;
+/** A fan's angular unit only changes when the leaves it needs cross one of these. */
+const CAPACITY_TIERS = [6, 10, 16, 24, 36, 54] as const;
+
+function capacityFor(need: number): number {
+  for (const tier of CAPACITY_TIERS) if (need <= tier) return tier;
+  let tier: number = CAPACITY_TIERS[5];
+  while (tier < need) tier = Math.ceil(tier * 1.5);
+  return tier;
+}
+
+/** Glyph and label sizes the scene's CSS draws; label placement and bounds depend on them. */
+export const CANVAS_LABEL_GEOMETRY = {
+  gap: 10,
+  width: 156,
+  height: 64,
+  focusWidth: 208,
+  focusHeight: 72,
+  /** Half the glyph plus the orchestrator's outer ring (CSS `--halo`), where the label gap starts. */
+  glyphRadius: {
+    focus: 53,
+    orchestrator: 38,
+    delegate: 25,
+    remote: 25,
+    workflow: 25,
+    subagent: 23,
+    earlier: 17,
+  },
+} as const;
+
+export type CanvasLabelSide = "below" | "above" | "left" | "right";
 
 export interface CanvasLayoutNode {
   readonly key: string;
@@ -585,7 +878,8 @@ export interface CanvasLayoutNode {
   /** Polar offset from the parent node, in degrees and pixels; null for a root. */
   readonly spoke: { readonly angle: number; readonly length: number } | null;
   readonly collapsed: boolean;
-  readonly labelAbove: boolean;
+  /** Which side of the glyph the label sits on, clear of every spoke. */
+  readonly label: CanvasLabelSide;
 }
 
 export interface CanvasBounds {
@@ -601,9 +895,139 @@ export interface CanvasLayout {
   readonly focusBounds: CanvasBounds;
 }
 
+/** The box a node's label covers on one side, in world coordinates. */
+export function canvasLabelRect(
+  point: { readonly x: number; readonly y: number },
+  side: CanvasLabelSide,
+  size: { readonly radius: number; readonly width: number; readonly height: number },
+): CanvasBounds {
+  const offset = size.radius + CANVAS_LABEL_GEOMETRY.gap;
+  switch (side) {
+    case "below":
+      return {
+        minX: point.x - size.width / 2,
+        maxX: point.x + size.width / 2,
+        minY: point.y + offset,
+        maxY: point.y + offset + size.height,
+      };
+    case "above":
+      return {
+        minX: point.x - size.width / 2,
+        maxX: point.x + size.width / 2,
+        minY: point.y - offset - size.height,
+        maxY: point.y - offset,
+      };
+    case "right":
+      return {
+        minX: point.x + offset,
+        maxX: point.x + offset + size.width,
+        minY: point.y - size.height / 2,
+        maxY: point.y + size.height / 2,
+      };
+    case "left":
+      return {
+        minX: point.x - offset - size.width,
+        maxX: point.x - offset,
+        minY: point.y - size.height / 2,
+        maxY: point.y + size.height / 2,
+      };
+  }
+}
+
+type Point = { readonly x: number; readonly y: number };
+
+/** Liang-Barsky clip: whether the segment from `a` to `b` crosses the box. */
+export function segmentCrossesRect(a: Point, b: Point, rect: CanvasBounds): boolean {
+  let start = 0;
+  let end = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const edges: ReadonlyArray<readonly [number, number]> = [
+    [-dx, a.x - rect.minX],
+    [dx, rect.maxX - a.x],
+    [-dy, a.y - rect.minY],
+    [dy, rect.maxY - a.y],
+  ];
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      if (q < 0) return false;
+      continue;
+    }
+    const t = q / p;
+    if (p < 0) {
+      if (t > end) return false;
+      if (t > start) start = t;
+    } else {
+      if (t < start) return false;
+      if (t < end) end = t;
+    }
+  }
+  return true;
+}
+
+function rectsOverlap(a: CanvasBounds, b: CanvasBounds): boolean {
+  return a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY;
+}
+
+/** How far a subtree reaches toward decreasing and increasing angle, in leaf widths. */
+interface FanExtent {
+  readonly minus: number;
+  readonly plus: number;
+}
+
 interface TreeLayout {
   readonly points: Map<string, { x: number; y: number; depth: number }>;
   readonly extent: number;
+}
+
+/**
+ * Places children center-out in creation order: the first on the parent's axis, then alternating
+ * sides, each outside the ones before. An append never moves a sibling, and a growing subtree only
+ * pushes the siblings outside it on its own side. An earlier-work stub stays outermost on the
+ * plus side.
+ */
+function arrangeFan(
+  kids: ReadonlyArray<string>,
+  extentOf: (key: string) => FanExtent,
+  isStub: (key: string) => boolean,
+): { readonly offsets: ReadonlyMap<string, number>; readonly extent: FanExtent } {
+  const offsets = new Map<string, number>();
+  let minus = 0;
+  let plus = 0;
+  let placed = 0;
+  const regular = kids.filter((key) => !isStub(key));
+  const stubs = kids.filter(isStub);
+  for (const key of regular) {
+    const extent = extentOf(key);
+    if (placed === 0) {
+      offsets.set(key, 0);
+      minus = extent.minus;
+      plus = extent.plus;
+    } else if (placed % 2 === 1) {
+      const offset = -(minus + extent.plus);
+      offsets.set(key, offset);
+      minus = -offset + extent.minus;
+    } else {
+      const offset = plus + extent.minus;
+      offsets.set(key, offset);
+      plus = offset + extent.plus;
+    }
+    placed += 1;
+  }
+  for (const key of stubs) {
+    const extent = extentOf(key);
+    if (placed === 0) {
+      offsets.set(key, 0);
+      minus = extent.minus;
+      plus = extent.plus;
+    } else {
+      const offset = plus + extent.minus;
+      offsets.set(key, offset);
+      plus = offset + extent.plus;
+    }
+    placed += 1;
+  }
+  return { offsets, extent: { minus: Math.max(0.5, minus), plus: Math.max(0.5, plus) } };
 }
 
 function layoutTree(
@@ -613,20 +1037,27 @@ function layoutTree(
 ): TreeLayout {
   const visibleChildren = (key: string) =>
     collapsed.has(key) ? [] : (graph.children.get(key) ?? []);
-  const leafCounts = new Map<string, number>();
-  const leaves = (key: string): number => {
-    const known = leafCounts.get(key);
-    if (known !== undefined) return known;
+  const isStub = (key: string) => graph.nodes.get(key)?.kind === "earlier";
+  const fans = new Map<string, ReturnType<typeof arrangeFan>>();
+  const leaf: FanExtent = { minus: 0.5, plus: 0.5 };
+  const fanOf = (key: string): ReturnType<typeof arrangeFan> => {
+    const known = fans.get(key);
+    if (known) return known;
     const kids = visibleChildren(key);
-    const count = kids.length === 0 ? 1 : kids.reduce((sum, kid) => sum + leaves(kid), 0);
-    leafCounts.set(key, count);
-    return count;
+    const fan =
+      kids.length === 0
+        ? { offsets: new Map<string, number>(), extent: leaf }
+        : arrangeFan(kids, (kid) => fanOf(kid).extent, isStub);
+    fans.set(key, fan);
+    return fan;
   };
 
   const points: TreeLayout["points"] = new Map([[rootKey, { x: 0, y: 0, depth: 0 }]]);
   if (visibleChildren(rootKey).length === 0) return { points, extent: LONE_EXTENT };
 
-  const unit = Math.min(MAX_UNIT, FAN_ARC / leaves(rootKey));
+  const rootFan = fanOf(rootKey);
+  const need = 2 * Math.max(rootFan.extent.minus, rootFan.extent.plus);
+  const unit = FAN_ARC / capacityFor(need);
   const firstRing = Math.max(MIN_RADIUS, FOOTPRINT / unit);
   let maxDepth = 1;
   const place = (key: string, depth: number, center: number, parentUnit: number) => {
@@ -635,11 +1066,9 @@ function layoutTree(
     const radius = firstRing + depth * RING_GAP;
     const childUnit =
       depth === 0 ? parentUnit : Math.min(parentUnit, (SPREAD * FOOTPRINT) / radius);
-    let cursor = center - (leaves(key) * childUnit) / 2;
+    const { offsets } = fanOf(key);
     for (const kid of kids) {
-      const width = leaves(kid) * childUnit;
-      const angle = cursor + width / 2;
-      cursor += width;
+      const angle = center + offsets.get(kid)! * childUnit;
       points.set(kid, {
         x: Math.cos(angle) * radius,
         y: Math.sin(angle) * radius,
@@ -659,18 +1088,87 @@ function spokeAngle(dx: number, dy: number): number {
   return degrees <= -90 ? degrees + 360 : degrees;
 }
 
-export const CANVAS_NODE_BOX = { halfWidth: 78, above: 74, below: 78 } as const;
+const LABEL_SIDES: ReadonlyArray<{
+  readonly side: CanvasLabelSide;
+  readonly x: number;
+  readonly y: number;
+}> = [
+  { side: "below", x: 0, y: 1 },
+  { side: "above", x: 0, y: -1 },
+  { side: "right", x: 1, y: 0 },
+  { side: "left", x: -1, y: 0 },
+];
 
-function boundsOf(points: Iterable<{ readonly x: number; readonly y: number }>): CanvasBounds {
+interface PlacedNode {
+  readonly key: string;
+  readonly point: Point;
+  readonly parent: Point | null;
+  readonly size: { readonly radius: number; readonly width: number; readonly height: number };
+}
+
+function glyphRect(node: PlacedNode): CanvasBounds {
+  const r = node.size.radius;
+  return {
+    minX: node.point.x - r,
+    maxX: node.point.x + r,
+    minY: node.point.y - r,
+    maxY: node.point.y + r,
+  };
+}
+
+/**
+ * Picks each label's side: never across a spoke, then clear of other glyphs and labels, then
+ * pointing away from the parent (below for a root).
+ */
+function chooseLabels(placed: ReadonlyArray<PlacedNode>): ReadonlyMap<string, CanvasLabelSide> {
+  const spokes = placed.flatMap((node) =>
+    node.parent === null ? [] : [{ from: node.parent, to: node.point }],
+  );
+  const glyphs = placed.map(glyphRect);
+  const labels: CanvasBounds[] = [];
+  const chosen = new Map<string, CanvasLabelSide>();
+  for (const [position, node] of placed.entries()) {
+    const outward =
+      node.parent === null
+        ? { x: 0, y: 1 }
+        : { x: node.point.x - node.parent.x, y: node.point.y - node.parent.y };
+    const ranked = LABEL_SIDES.map((candidate, order) => ({
+      ...candidate,
+      order,
+      alignment: candidate.x * outward.x + candidate.y * outward.y,
+    })).sort((a, b) => b.alignment - a.alignment || a.order - b.order);
+    let best: {
+      readonly side: CanvasLabelSide;
+      readonly rect: CanvasBounds;
+      readonly cost: number;
+    } | null = null;
+    for (const [rank, candidate] of ranked.entries()) {
+      const rect = canvasLabelRect(node.point, candidate.side, node.size);
+      let cost = rank;
+      for (const spoke of spokes) if (segmentCrossesRect(spoke.from, spoke.to, rect)) cost += 1000;
+      for (const [other, glyph] of glyphs.entries()) {
+        if (other !== position && rectsOverlap(rect, glyph)) cost += 20;
+      }
+      for (const label of labels) if (rectsOverlap(rect, label)) cost += 10;
+      if (best === null || cost < best.cost) best = { side: candidate.side, rect, cost };
+      if (cost === rank) break;
+    }
+    labels.push(best!.rect);
+    chosen.set(node.key, best!.side);
+  }
+  return chosen;
+}
+
+function boundsOf(rects: Iterable<CanvasBounds>): CanvasBounds {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const point of points) {
-    minX = Math.min(minX, point.x - CANVAS_NODE_BOX.halfWidth);
-    maxX = Math.max(maxX, point.x + CANVAS_NODE_BOX.halfWidth);
-    minY = Math.min(minY, point.y - CANVAS_NODE_BOX.above);
-    maxY = Math.max(maxY, point.y + CANVAS_NODE_BOX.below);
+  for (const rect of rects) {
+    minX = Math.min(minX, rect.minX);
+    maxX = Math.max(maxX, rect.maxX);
+    minY = Math.min(minY, rect.minY);
+    maxY = Math.max(maxY, rect.maxY);
   }
   return Number.isFinite(minX)
     ? { minX, minY, maxX, maxY }
@@ -711,17 +1209,28 @@ export function layoutCanvasGraph(
     });
   }
 
-  const nodes = new Map<string, CanvasLayoutNode>();
-  const focusPoints: Array<{ x: number; y: number }> = [];
+  const placed: PlacedNode[] = [];
+  const meta = new Map<string, Omit<CanvasLayoutNode, "label">>();
   for (const [root, tree] of trees) {
     const origin = origins.get(root)!;
     for (const [key, point] of tree.points) {
       const node = graph.nodes.get(key)!;
       const parent = node.parentKey === null ? undefined : tree.points.get(node.parentKey);
-      const collapsed = options.collapsed.has(key);
       const absolute = { x: origin.x + point.x, y: origin.y + point.y };
-      if (root === focusKey) focusPoints.push(absolute);
-      nodes.set(key, {
+      const focused = key === focusKey;
+      placed.push({
+        key,
+        point: absolute,
+        parent: parent ? { x: origin.x + parent.x, y: origin.y + parent.y } : null,
+        size: {
+          radius: focused
+            ? CANVAS_LABEL_GEOMETRY.glyphRadius.focus
+            : CANVAS_LABEL_GEOMETRY.glyphRadius[node.kind],
+          width: focused ? CANVAS_LABEL_GEOMETRY.focusWidth : CANVAS_LABEL_GEOMETRY.width,
+          height: focused ? CANVAS_LABEL_GEOMETRY.focusHeight : CANVAS_LABEL_GEOMETRY.height,
+        },
+      });
+      meta.set(key, {
         key,
         ...absolute,
         depth: point.depth,
@@ -731,29 +1240,52 @@ export function layoutCanvasGraph(
               length: Math.hypot(point.x - parent.x, point.y - parent.y),
             }
           : null,
-        collapsed,
-        labelAbove: point.depth === 0 && !collapsed && (graph.children.get(key)?.length ?? 0) > 0,
+        collapsed: options.collapsed.has(key),
       });
     }
   }
-  return { nodes, bounds: boundsOf(nodes.values()), focusBounds: boundsOf(focusPoints) };
+
+  const labels = chooseLabels(placed);
+  const nodes = new Map<string, CanvasLayoutNode>();
+  const all: CanvasBounds[] = [];
+  const focus: CanvasBounds[] = [];
+  const focusTree = focusKey === null ? undefined : trees.get(focusKey);
+  for (const node of placed) {
+    const label = labels.get(node.key)!;
+    nodes.set(node.key, { ...meta.get(node.key)!, label });
+    const rects = [glyphRect(node), canvasLabelRect(node.point, label, node.size)];
+    all.push(...rects);
+    if (focusTree?.points.has(node.key)) focus.push(...rects);
+  }
+  return { nodes, bounds: boundsOf(all), focusBounds: boundsOf(focus) };
 }
 
 export type CanvasSignal =
-  /** Work or a message travelled from a parent agent to its child. */
-  | { readonly type: "delegate"; readonly from: string; readonly to: string }
-  /** A child's result travelled back to its parent. */
+  /** A new agent started under its parent; `task` is the first line of what it was given. */
+  | {
+      readonly type: "spawn";
+      readonly from: string;
+      readonly to: string;
+      readonly task: string | null;
+    }
+  /** A child finished or failed and its result travelled back to its parent. */
   | {
       readonly type: "return";
       readonly from: string;
       readonly to: string;
       readonly failed: boolean;
+      readonly result: string | null;
     }
+  /** A child sent the root a recorded message. */
+  | { readonly type: "report"; readonly from: string; readonly to: string }
+  /** The root sent a child a recorded message. */
+  | { readonly type: "send"; readonly from: string; readonly to: string }
   /** The user's request reached a root. */
   | { readonly type: "command"; readonly key: string }
   | { readonly type: "activate"; readonly key: string }
   | { readonly type: "attention"; readonly key: string }
-  | { readonly type: "settle"; readonly key: string; readonly failed: boolean };
+  /** Played in place: a root ended, or any node stopped without a result. */
+  | { readonly type: "settle"; readonly key: string; readonly tone: "done" | "failed" | "stopped" };
 
 /**
  * The execution events between two snapshots of one view. Every animation the canvas plays comes
@@ -765,41 +1297,76 @@ export function diffCanvasSignals(
 ): ReadonlyArray<CanvasSignal> {
   if (previous === null) return [];
   const signals: CanvasSignal[] = [];
+  // A newcomer under a parent that was not there either arrived with a fold, a refocus or a
+  // satellite appearing, unless that parent was itself spawned in this snapshot.
+  const spawned = new Map<string, boolean>();
+  const isSpawn = (node: CanvasNode): boolean => {
+    const known = spawned.get(node.key);
+    if (known !== undefined) return known;
+    spawned.set(node.key, false);
+    let result = false;
+    if (
+      node.parentKey !== null &&
+      node.kind !== "earlier" &&
+      !previous.nodes.has(node.key) &&
+      isLiveCanvasState(node.state)
+    ) {
+      const parent = next.nodes.get(node.parentKey);
+      result = previous.nodes.has(node.parentKey) || (parent !== undefined && isSpawn(parent));
+    }
+    spawned.set(node.key, result);
+    return result;
+  };
   for (const node of next.nodes.values()) {
+    if (node.kind === "earlier") continue;
     const before = previous.nodes.get(node.key);
     const parentKey = node.parentKey;
     if (before === undefined) {
-      if (parentKey !== null && previous.nodes.has(parentKey) && ACTIVE_STATES.has(node.state)) {
-        signals.push({ type: "delegate", from: parentKey, to: node.key });
+      if (parentKey !== null && isSpawn(node)) {
+        signals.push({
+          type: "spawn",
+          from: parentKey,
+          to: node.key,
+          task: firstLine(node.task ?? node.title),
+        });
       }
       continue;
     }
-    // A thread's first message is its spawn, which the node's arrival already signalled.
-    const messaged =
-      node.messageMark !== null &&
-      before.messageMark !== null &&
-      node.messageMark !== before.messageMark;
-    if (parentKey === null) {
-      if (node.commandMark !== null && node.commandMark !== before.commandMark) {
-        signals.push({ type: "command", key: node.key });
-      }
-    } else if (messaged && node.commandMark === before.commandMark) {
-      signals.push({ type: "delegate", from: parentKey, to: node.key });
+    if (
+      parentKey === null &&
+      node.commandMark !== null &&
+      node.commandMark !== before.commandMark
+    ) {
+      signals.push({ type: "command", key: node.key });
     }
     if (node.state === before.state) continue;
     const wasLive = isLiveCanvasState(before.state);
     if (ACTIVE_STATES.has(node.state) && !ACTIVE_STATES.has(before.state)) {
       if (before.state !== "waiting") signals.push({ type: "activate", key: node.key });
-    } else if (node.state === "approval" || node.state === "input") {
+    } else if (needsUser(node.state)) {
       signals.push({ type: "attention", key: node.key });
-    } else if (node.state === "failed" || (wasLive && !isLiveCanvasState(node.state))) {
+    } else if (node.state === "failed" || (node.state === "done" && wasLive)) {
       const failed = node.state === "failed";
       signals.push(
         parentKey === null
-          ? { type: "settle", key: node.key, failed }
-          : { type: "return", from: node.key, to: parentKey, failed },
+          ? { type: "settle", key: node.key, tone: failed ? "failed" : "done" }
+          : {
+              type: "return",
+              from: node.key,
+              to: parentKey,
+              failed,
+              result: firstLine(failed ? (node.error ?? node.result) : node.result),
+            },
       );
+    } else if (wasLive && (node.state === "stopped" || node.state === "idle")) {
+      signals.push({ type: "settle", key: node.key, tone: "stopped" });
     }
+  }
+  const seen = new Set(previous.messages.map((message) => message.id));
+  for (const message of next.messages) {
+    if (seen.has(message.id)) continue;
+    if (!next.nodes.has(message.from) || !next.nodes.has(message.to)) continue;
+    signals.push({ type: message.type, from: message.from, to: message.to });
   }
   return signals;
 }

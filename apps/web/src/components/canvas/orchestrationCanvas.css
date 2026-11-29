@@ -1,46 +1,47 @@
 /*
  * Geometry and motion of the orchestration canvas. Positions arrive as custom properties, and
- * pulses and ripples are elements the signal player adds, so none of this fits in class names.
- * Every animation here runs once; nothing repaints while agents are idle.
+ * pulses, chips and ripples are elements the signal player adds, so none of this fits in class
+ * names. Every animation here runs once; nothing repaints while agents are idle.
  */
 [data-canvas-viewport] {
   --canvas-surface: color-mix(in srgb, var(--background) 93%, var(--contrast-foreground) 7%);
   --canvas-line: color-mix(in srgb, var(--contrast-foreground) 16%, transparent);
-  --canvas-grid-size: 32px;
-  --canvas-grid-x: 0px;
-  --canvas-grid-y: 0px;
+  --canvas-arrow: color-mix(in srgb, var(--contrast-foreground) 34%, transparent);
+  --canvas-neutral: color-mix(in srgb, var(--contrast-foreground) 72%, transparent);
   --canvas-glide: 460ms cubic-bezier(0.22, 1, 0.36, 1);
   position: relative;
   overflow: hidden;
   touch-action: none;
   cursor: grab;
   background-color: var(--background);
-  background-image:
-    radial-gradient(
-      ellipse 70% 60% at 50% 42%,
-      color-mix(in srgb, var(--info) 9%, transparent),
-      transparent 72%
-    ),
-    radial-gradient(
-      circle at center,
-      color-mix(in srgb, var(--contrast-foreground) 13%, transparent) 1px,
-      transparent 1.4px
-    );
-  background-size:
-    100% 100%,
-    var(--canvas-grid-size) var(--canvas-grid-size);
-  background-position:
-    0 0,
-    var(--canvas-grid-x) var(--canvas-grid-y);
+  background-image: radial-gradient(
+    ellipse 70% 60% at 50% 42%,
+    color-mix(in srgb, var(--info) 9%, transparent),
+    transparent 72%
+  );
 }
 
 [data-canvas-viewport][data-dragging] {
   cursor: grabbing;
 }
 
-[data-canvas-viewport][data-gliding] {
+/* The camera moves this layer by less than one cell per pan, and resizes its cells only on zoom. */
+[data-canvas-grid] {
+  position: absolute;
+  inset: -64px;
+  background-image: radial-gradient(
+    circle at center,
+    color-mix(in srgb, var(--contrast-foreground) 13%, transparent) 1px,
+    transparent 1.4px
+  );
+  background-size: 32px 32px;
+  pointer-events: none;
+  will-change: transform;
+}
+
+[data-canvas-viewport][data-gliding] [data-canvas-grid] {
   transition:
-    background-position var(--canvas-glide),
+    transform var(--canvas-glide),
     background-size var(--canvas-glide);
 }
 
@@ -63,14 +64,56 @@
   transition: transform var(--canvas-glide);
 }
 
+/*
+ * Sizes by kind. A branch carries its child's kind too, so its spoke knows where the child's
+ * glyph (and the work meter around it) begins. `--ring` is the orchestrator's outer ring.
+ */
+:is([data-canvas-node], [data-canvas-branch]) {
+  --size: 46px;
+  --ring: 0px;
+  --halo: calc(var(--size) / 2 + var(--ring));
+}
+
+:is([data-canvas-node], [data-canvas-branch])[data-kind="orchestrator"] {
+  --size: 58px;
+  --ring: 9px;
+}
+
+:is([data-canvas-node], [data-canvas-branch]):is(
+  [data-kind="delegate"],
+  [data-kind="remote"],
+  [data-kind="workflow"]
+) {
+  --size: 50px;
+}
+
+:is([data-canvas-node], [data-canvas-branch])[data-kind="earlier"] {
+  --size: 34px;
+}
+
+[data-canvas-node][data-focus="true"] {
+  --size: 80px;
+  --ring: 13px;
+}
+
 [data-canvas-branch] {
+  --spoke: var(--canvas-line);
+  --spoke-arrow: var(--canvas-arrow);
   position: absolute;
   top: 0;
   left: 0;
   transform: rotate(var(--angle));
-  transition:
-    transform var(--canvas-glide),
-    opacity 320ms ease-out;
+  transition: transform var(--canvas-glide);
+}
+
+[data-canvas-branch][data-live="true"] {
+  --spoke: color-mix(in srgb, var(--info) 62%, transparent);
+  --spoke-arrow: color-mix(in srgb, var(--info) 88%, transparent);
+}
+
+[data-canvas-branch][data-attention="true"] {
+  --spoke: color-mix(in srgb, var(--warning) 62%, transparent);
+  --spoke-arrow: color-mix(in srgb, var(--warning) 88%, transparent);
 }
 
 [data-canvas-spoke] {
@@ -79,32 +122,26 @@
   left: 0;
   width: var(--radius);
   height: 1px;
-  color: var(--canvas-line);
-  background: linear-gradient(to right, transparent 26px, currentColor 64px);
+  background: linear-gradient(to right, transparent 26px, var(--spoke) 64px);
+  transform-origin: 0 50%;
   transition:
     width var(--canvas-glide),
-    color 400ms ease-out;
+    background 400ms ease-out;
 }
 
-/* Points from the delegating agent toward the one it drives. */
+/* Points from the delegating agent at the one it drives, just short of the child's glyph. */
 [data-canvas-spoke]::after {
   position: absolute;
   top: 50%;
-  left: 54%;
-  width: 5px;
-  height: 5px;
-  border-top: 1px solid currentColor;
-  border-right: 1px solid currentColor;
+  left: calc(var(--radius) - var(--halo) - 17px);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 7px solid var(--spoke-arrow);
   content: "";
-  transform: translate(-50%, -50%) rotate(45deg);
-}
-
-[data-canvas-branch][data-live="true"] > [data-canvas-spoke] {
-  color: color-mix(in srgb, var(--info) 62%, transparent);
-}
-
-[data-canvas-branch][data-attention="true"] > [data-canvas-spoke] {
-  color: color-mix(in srgb, var(--warning) 62%, transparent);
+  transform: translateY(-50%);
+  transition:
+    left var(--canvas-glide),
+    border-left-color 400ms ease-out;
 }
 
 [data-canvas-anchor] {
@@ -115,47 +152,13 @@
   transition: transform var(--canvas-glide);
 }
 
-/* A hierarchy grows out of its parent, but only after the first paint: loading is not an event. */
-[data-canvas-world][data-live="true"] [data-canvas-branch] {
-  @starting-style {
-    opacity: 0;
-  }
-}
-
-[data-canvas-world][data-live="true"] [data-canvas-anchor] {
-  @starting-style {
-    transform: translateX(0px) rotate(calc(var(--angle) * -1)) scale(0.4);
-  }
-}
-
-[data-canvas-world][data-live="true"] [data-canvas-spoke] {
-  @starting-style {
-    width: 0px;
-  }
-}
-
 [data-canvas-node] {
   --state: var(--contrast-muted-foreground);
-  --size: 46px;
   position: absolute;
   top: 0;
   left: 0;
   width: 0;
   height: 0;
-}
-
-[data-canvas-node][data-kind="orchestrator"] {
-  --size: 58px;
-}
-
-[data-canvas-node][data-kind="delegate"],
-[data-canvas-node][data-kind="remote"],
-[data-canvas-node][data-kind="workflow"] {
-  --size: 50px;
-}
-
-[data-canvas-node][data-focus="true"] {
-  --size: 80px;
 }
 
 [data-canvas-node][data-state="working"],
@@ -190,6 +193,7 @@
   transition:
     border-color 400ms ease-out,
     box-shadow 400ms ease-out,
+    opacity 400ms ease-out,
     top var(--canvas-glide),
     left var(--canvas-glide),
     width var(--canvas-glide),
@@ -214,6 +218,15 @@
   border-style: dashed;
 }
 
+/* Idle is the quiet default: no badge, and it steps back from the agents that did something. */
+[data-canvas-node][data-state="idle"] [data-canvas-glyph] {
+  opacity: 0.62;
+}
+
+[data-canvas-node][data-state="idle"] [data-canvas-label] {
+  opacity: 0.72;
+}
+
 [data-canvas-glyph]:focus-visible,
 [data-canvas-node][data-selected="true"] [data-canvas-glyph] {
   outline: none;
@@ -226,7 +239,7 @@
 /* The orchestrator carries a second, quieter ring so the hub reads at any zoom. */
 [data-canvas-node][data-kind="orchestrator"] [data-canvas-glyph]::before {
   position: absolute;
-  inset: -9px;
+  inset: calc(var(--ring) * -1);
   border: 1px solid color-mix(in srgb, var(--contrast-foreground) 12%, transparent);
   border-radius: 9999px;
   content: "";
@@ -234,8 +247,50 @@
 }
 
 [data-canvas-node][data-focus="true"] [data-canvas-glyph]::before {
-  inset: -13px;
   border-color: color-mix(in srgb, var(--state) 30%, transparent);
+}
+
+[data-canvas-node][data-kind="earlier"] [data-canvas-glyph] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--contrast-foreground) 24%, transparent);
+  box-shadow: none;
+  color: var(--contrast-muted-foreground);
+}
+
+[data-canvas-badge] {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid color-mix(in srgb, var(--state) 70%, transparent);
+  border-radius: 9999px;
+  background: var(--canvas-surface);
+  color: var(--state);
+}
+
+/* Twelve segments around a working node; each real step lights one, which then fades back. */
+[data-canvas-meter] {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+[data-canvas-meter] > span {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 5px;
+  margin: -2.5px 0 0 -1px;
+  border-radius: 1px;
+  background: var(--state);
+  /* stepWorkMeter fades a lit segment back to this opacity. */
+  opacity: 0.18;
+  transform: rotate(calc(var(--i) * 30deg)) translateY(calc((var(--halo) + 4.5px) * -1));
 }
 
 [data-canvas-voice-halo] {
@@ -256,32 +311,63 @@
     transform 110ms linear;
 }
 
-[data-canvas-viewport][data-voice="recording"] [data-canvas-voice-halo] {
+[data-canvas-node][data-voice="recording"] [data-canvas-voice-halo],
+[data-canvas-voice-halo][data-voice="recording"] {
   opacity: 1;
 }
 
+/* Sizes match CANVAS_LABEL_GEOMETRY, which places labels clear of every spoke. */
 [data-canvas-label] {
+  --label-width: 156px;
   position: absolute;
-  top: calc(var(--size) / 2 + 9px);
-  left: -78px;
-  width: 156px;
+  top: calc(var(--halo) + 10px);
+  left: calc(var(--label-width) / -2);
+  width: var(--label-width);
   pointer-events: none;
-  transition: top var(--canvas-glide);
+  transition:
+    top var(--canvas-glide),
+    opacity 400ms ease-out;
 }
 
-[data-canvas-label][data-above="true"] {
+[data-canvas-node][data-focus="true"] [data-canvas-label] {
+  --label-width: 208px;
+}
+
+[data-canvas-label][data-label="above"] {
   top: auto;
-  bottom: calc(var(--size) / 2 + 18px);
+  bottom: calc(var(--halo) + 10px);
+}
+
+[data-canvas-label]:is([data-label="left"], [data-label="right"]) {
+  top: 0;
+  transform: translateY(-50%);
+}
+
+[data-canvas-label][data-label="left"] {
+  left: auto;
+  right: calc(var(--halo) + 10px);
+}
+
+[data-canvas-label][data-label="right"] {
+  left: calc(var(--halo) + 10px);
 }
 
 [data-canvas-label] > * {
   background: color-mix(in srgb, var(--background) 82%, transparent);
 }
 
-[data-canvas-fold] {
-  position: absolute;
-  top: calc(var(--size) / 2 - 12px);
-  left: calc(var(--size) / 2 - 10px);
+[data-canvas-label] :is([data-canvas-title], [data-canvas-fold]) {
+  pointer-events: auto;
+}
+
+/* An expanded node's fold control waits for hover or focus, so it never adds noise to the tree. */
+[data-canvas-fold][data-expanded="true"] {
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+[data-canvas-node]:is(:hover, :focus-within) [data-canvas-fold][data-expanded="true"] {
+  opacity: 1;
 }
 
 [data-canvas-ripple] {
@@ -318,13 +404,35 @@
   content: "";
 }
 
+[data-canvas-chip] {
+  --signal: var(--info);
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: 168px;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--signal) 55%, transparent);
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--canvas-surface) 92%, transparent);
+  color: var(--contrast-foreground);
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0;
+  pointer-events: none;
+}
+
 [data-canvas-pulse="return"],
-[data-canvas-ripple="return"] {
+[data-canvas-ripple="return"],
+[data-canvas-chip="return"] {
   --signal: var(--success);
 }
 
 [data-canvas-pulse="failed"],
-[data-canvas-ripple="failed"] {
+[data-canvas-ripple="failed"],
+[data-canvas-chip="failed"] {
   --signal: var(--error);
 }
 
@@ -332,9 +440,16 @@
   --signal: var(--warning);
 }
 
-[data-canvas-ripple="delegate"],
+[data-canvas-ripple="spawn"],
 [data-canvas-ripple="command"] {
   --signal: var(--info);
+}
+
+/* Messages between agents and a stop carry no verdict, so they travel in the neutral tone. */
+[data-canvas-pulse="message"],
+[data-canvas-ripple="message"],
+[data-canvas-ripple="stopped"] {
+  --signal: var(--canvas-neutral);
 }
 
 @media (prefers-reduced-motion: reduce) {
