@@ -37,6 +37,7 @@ const state = vi.hoisted(() => ({
   diffFilesCollapsed: false,
   project: {
     workspaceRoot: "/project",
+    trackedFolders: [] as string[],
     repositoryIdentity: null as { rootPath: string } | null,
   },
   toolCallItem: null as unknown,
@@ -54,8 +55,8 @@ vi.mock("~/state/server", () => ({
 }));
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
-    diffPreview: ({ input }: { input: { baseRef?: string } }) =>
-      state.previews.get(input.baseRef ?? null)!,
+    diffPreview: ({ input }: { input: { baseRef?: string; cwd: string } }) =>
+      state.previews.get(input.cwd) ?? state.previews.get(input.baseRef ?? null)!,
     branchCommits: () => state.commits,
     diffFilePatch: () => state.patch,
     diffFileContents: {},
@@ -77,7 +78,21 @@ vi.mock("~/state/entities", () => ({
 }));
 vi.mock("~/state/filesystem", () => ({
   useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
-  filesystemEnvironment: {},
+  filesystemEnvironment: {
+    taskFolder: () =>
+      Atom.make(
+        AsyncResult.success({
+          taskFolder: {
+            projectIsWorktree: false,
+            repositories: state.project.trackedFolders.map((name) => ({
+              name,
+              repositoryPath: `/projects/${name}`,
+              worktreePath: `${cwd}/${name}`,
+            })),
+          },
+        }),
+      ),
+  },
 }));
 vi.mock("~/hooks/useThreadRouteTarget", () => ({ useThreadRouteRef: () => state.threadRef }));
 vi.mock("~/hooks/useSettings", () => ({
@@ -148,13 +163,14 @@ function setup(failedBaseRef: string | null) {
     useDiffPanelStore.setState({
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
+      gitRepositoryPathByThreadKey: {},
     });
     useDiffPanelSessionStore.setState({ collapsedFileKeysByScopeKey: {} });
     useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
   };
   reset();
   state.diffFilesCollapsed = false;
-  state.project = { workspaceRoot: "/project", repositoryIdentity: null };
+  state.project = { workspaceRoot: "/project", trackedFolders: [], repositoryIdentity: null };
   state.toolCallItem = null;
   state.checkpoints = [];
   state.checkpointDiff = null;
@@ -259,6 +275,36 @@ it.each([
     });
   },
 );
+
+it("opens an inspector-selected repository at its task worktree", async () => {
+  using context = setup(null);
+  state.project.trackedFolders = ["api", "client"];
+  const metadata = preview();
+  state.previews.set(
+    `${cwd}/client`,
+    Atom.make(
+      AsyncResult.success({
+        ...metadata,
+        sources: [
+          {
+            ...metadata.sources[0]!,
+            kind: "working-tree" as const,
+            files: [{ path: "client-only.ts", previousPath: null, additions: 1, deletions: 0 }],
+          },
+        ],
+      }),
+    ),
+  );
+  const store = useDiffPanelStore.getState();
+  store.selectGitRepository(context.threadRef, "/projects/client");
+  store.selectGitScope(context.threadRef, "unstaged");
+  await using screen = await render(
+    <RegistryContext value={context.registry}>
+      <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext>,
+  );
+  await expect.element(screen.getByText("client-only.ts", { exact: true })).toBeVisible();
+});
 
 it("opens a repository-relative file from a nested project without a remote", async () => {
   using context = setup("origin/orphan");
@@ -538,7 +584,11 @@ it("opens a file from a tool call's diff by the path its agent recorded", async 
   using context = setup("origin/orphan");
   // A local thread in a project that is the repository's apps/web folder.
   state.thread = { ...state.thread!, worktreePath: null };
-  state.project = { workspaceRoot: "/repo/apps/web", repositoryIdentity: { rootPath: "/repo" } };
+  state.project = {
+    ...state.project,
+    workspaceRoot: "/repo/apps/web",
+    repositoryIdentity: { rootPath: "/repo" },
+  };
   const status = AsyncResult.getOrThrow(context.registry.get(state.status));
   state.status = Atom.make(
     AsyncResult.success({ ...status, workingTree: { ...status.workingTree, rootPath: "/repo" } }),

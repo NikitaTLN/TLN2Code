@@ -28,8 +28,13 @@ To make another thread the orchestrator, double-click it, or pick it under **Thr
 
 ## Inspect an agent
 
-Select an agent to see its task, model, and result, its recent messages and tool calls, and the
-files it changed. Select **Needs approval** to review the request before sending more instructions.
+Select an agent to see its task and result in **Overview**. **Activity** shows recent messages and
+tool calls, newest first. **Changes** shows uncommitted files in the selected checkout, including
+edits by anyone sharing it. If the thread works across repositories, use the repository picker
+to choose the checkout to review. Recorded turns show the changes captured for that agent. Select
+**Review changes** to open the corresponding diff in the thread.
+
+Select **Needs approval** to review the request before sending more instructions.
 You can approve, decline, or stop work from the inspector. Open the thread to answer a question or read the full conversation.
 
 ## Move around
