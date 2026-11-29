@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 
 import { useClientSettings } from "../../hooks/useSettings";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { useEnvironment } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope } from "../../state/session";
@@ -26,13 +27,13 @@ import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 const SCHEDULE_TITLE_MAX = 60;
-const RUN_AT_FORMATTER = new Intl.DateTimeFormat(undefined, {
+const RUN_AT_FORMAT: Intl.DateTimeFormatOptions = {
   weekday: "short",
   month: "short",
   day: "numeric",
   hour: "numeric",
   minute: "2-digit",
-});
+};
 
 function hasPassed(iso: string): boolean {
   return Date.parse(iso) <= Date.now();
@@ -65,6 +66,7 @@ export function ComposerScheduleSendButton(props: {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const gt = useGT();
+  const locale = useFormattingLocale();
 
   // Older servers reject one-time schedules.
   if (environment?.serverConfig?.environment.capabilities.oneTimeSchedules !== true) return null;
@@ -120,7 +122,7 @@ export function ComposerScheduleSendButton(props: {
       type: "success",
       title: gt("Message scheduled"),
       description: gt("Sends {time}. Manage it in Automations.", {
-        time: RUN_AT_FORMATTER.format(new Date(runAt)),
+        time: new Date(runAt).toLocaleString(locale, RUN_AT_FORMAT),
       }),
     });
   };
