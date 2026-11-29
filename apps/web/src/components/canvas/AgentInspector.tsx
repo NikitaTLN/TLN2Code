@@ -8,7 +8,14 @@ import type { PendingThreadRequests } from "@t3tools/client-runtime/state/thread
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { ArrowUpRightIcon, CrosshairIcon, SquareIcon, XIcon } from "lucide-react";
+import {
+  ArrowUpRightIcon,
+  CrosshairIcon,
+  MessageSquareIcon,
+  TerminalIcon,
+  SquareIcon,
+  XIcon,
+} from "lucide-react";
 import { useState, type CSSProperties, type ReactNode } from "react";
 
 import { useNowMinute } from "~/hooks/useNowMinute";
@@ -19,14 +26,17 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import {
   derivePendingApprovals,
+  findLatestTaskList,
   derivePendingUserInputs,
   deriveTimelineEntriesFromVisibleTurnItems,
   type TimelineEntry,
 } from "~/session-logic";
 import {
+  useProject,
   useQuietThreadProjection,
   useQuietThreadShell,
-  useThreadCheckpointSummaries,
+  useAssistantMessageText,
+  useThreadError,
   useThreadShell,
   useThreadStatus,
   useTimelineVisibleTurnItems,
@@ -41,7 +51,7 @@ import { ThreadApprovalCard } from "../chat/ChildThreadApprovals";
 import { RightPanelResizeHandle } from "../preview/RightPanelResizeHandle";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
-import { Spinner } from "../ui/spinner";
+import { ThreadDetailsTasks } from "../chat/ThreadDetailsTasks";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import {
   CANVAS_STATE_LABELS,
@@ -50,6 +60,7 @@ import {
   canvasNodeProvider,
   type CanvasProviderEntries,
 } from "./CanvasScene";
+import { InspectorChanges } from "./InspectorChanges";
 import type { CanvasNode, CanvasNodeKind } from "./orchestrationGraph.logic";
 
 const TABS = [
@@ -161,25 +172,10 @@ function deriveCanvasNowLine(input: {
 
 function Section({ title, children }: { readonly title: string; readonly children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-1.5">
-      <h3 className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
-        {title}
-      </h3>
+    <section className="flex min-w-0 flex-col gap-2">
+      <h3 className="text-sm font-semibold text-foreground">{title}</h3>
       {children}
     </section>
-  );
-}
-
-function Prose({ text, clamp = false }: { readonly text: string; readonly clamp?: boolean }) {
-  return (
-    <p
-      className={cn(
-        "text-sm wrap-anywhere whitespace-pre-wrap text-foreground",
-        clamp && "line-clamp-6",
-      )}
-    >
-      {text}
-    </p>
   );
 }
 
@@ -187,7 +183,7 @@ function Fact({ label, children }: { readonly label: string; readonly children: 
   return (
     <div className="flex items-baseline justify-between gap-3 text-sm">
       <dt className="shrink-0 text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 truncate text-right text-foreground">{children}</dd>
+      <dd className="min-w-0 wrap-anywhere text-right text-foreground">{children}</dd>
     </div>
   );
 }
@@ -224,96 +220,139 @@ function InspectorNowLine({ node }: { readonly node: CanvasNode }) {
 function ActivityRow({
   entry,
   timestampFormat,
+  threadRef,
 }: {
+  readonly threadRef: ScopedThreadRef;
   readonly entry: TimelineEntry;
   readonly timestampFormat: Parameters<typeof formatShortTimestamp>[1];
 }) {
   const gt = useGT();
-  const time = (
-    <time
-      dateTime={entry.createdAt}
-      className="shrink-0 text-2xs text-muted-foreground tabular-nums"
-    >
-      {formatShortTimestamp(entry.createdAt, timestampFormat)}
-    </time>
+  const liveText = useAssistantMessageText(
+    threadRef,
+    entry.kind === "message" && entry.message.streaming ? entry.projectedItem?.item.id : undefined,
   );
-  if (entry.kind === "message") {
-    const fromAgent = entry.message.role === "assistant";
-    return (
-      <li className="flex flex-col gap-0.5">
-        <span className="flex items-baseline justify-between gap-2">
-          <span className="text-2xs font-medium text-muted-foreground">
-            {fromAgent
-              ? gt("Reply", { $context: "label of a message an agent wrote" })
-              : entry.message.senderThreadId !== undefined
-                ? gt("From another agent")
-                : gt("Request", { $context: "label of a message sent to an agent" })}
-          </span>
-          {time}
-        </span>
-        <p className="line-clamp-5 text-sm wrap-anywhere whitespace-pre-wrap text-foreground">
-          {entry.message.text.trim()}
-        </p>
-      </li>
-    );
-  }
-  if (entry.kind === "work") {
-    const files = entry.entry.changedFiles ?? [];
-    const detail = entry.entry.command ?? entry.entry.detail;
-    return (
-      <li className="flex flex-col gap-0.5">
-        <span className="flex items-baseline justify-between gap-2">
+  const work = entry.kind === "work" ? entry.entry : null;
+  const label =
+    entry.kind === "message"
+      ? entry.message.role === "assistant"
+        ? gt("Reply", { $context: "label of a message an agent wrote" })
+        : entry.message.senderThreadId !== undefined || entry.message.linkedSender !== undefined
+          ? gt("From another agent")
+          : gt("Request", { $context: "label of a message sent to an agent" })
+      : entry.kind === "sent-message"
+        ? gt("Sent message")
+        : entry.kind === "proposed-plan"
+          ? gt("Proposed plan")
+          : work?.label;
+  const text =
+    entry.kind === "message"
+      ? (liveText ?? entry.message.text).trim() ||
+        entry.message.attachments?.map((file) => file.name).join(", ")
+      : entry.kind === "sent-message"
+        ? entry.text
+        : entry.kind === "proposed-plan"
+          ? entry.proposedPlan.planMarkdown
+          : (work?.command ?? work?.detail);
+  const Icon = work ? TerminalIcon : MessageSquareIcon;
+  return (
+    <li className="flex min-w-0 gap-2.5 border-b border-border py-3 first:pt-0 last:border-0">
+      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-secondary-label">
+        <Icon className="size-3.5" aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
           <span
             className={cn(
-              "min-w-0 truncate text-xs font-medium",
-              entry.entry.tone === "error" ? "text-error-foreground" : "text-secondary-label",
+              "min-w-0 text-sm font-medium wrap-anywhere",
+              work?.tone === "error" && "text-error-foreground",
             )}
           >
-            {entry.entry.label}
+            {label}
           </span>
-          {time}
-        </span>
-        {files.length > 0 ? (
-          <ul className="m-0 flex list-none flex-col p-0">
-            {files.map((file) => (
-              <li key={file} className="truncate font-mono text-2xs text-muted-foreground">
-                {file}
-              </li>
+          <time dateTime={entry.createdAt} className="text-xs text-secondary-label tabular-nums">
+            {formatShortTimestamp(entry.createdAt, timestampFormat)}
+          </time>
+        </div>
+        {text ? (
+          <p
+            className={cn(
+              "mt-1 line-clamp-6 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap",
+              work && "font-mono text-xs",
+            )}
+          >
+            {text}
+          </p>
+        ) : null}
+        {work?.changedFiles?.length ? (
+          <ul className="mt-1 space-y-1 font-mono text-xs leading-relaxed wrap-anywhere">
+            {work.changedFiles.map((file) => (
+              <li key={file}>{file}</li>
             ))}
           </ul>
-        ) : detail ? (
-          <span className="line-clamp-3 font-mono text-2xs wrap-anywhere whitespace-pre-wrap text-muted-foreground">
-            {detail}
-          </span>
         ) : null}
-      </li>
-    );
-  }
-  return null;
-}
-
-function scrollToNewest(list: HTMLOListElement | null) {
-  const viewport = list?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
-  if (viewport) viewport.scrollTop = viewport.scrollHeight;
-}
-
-function ActivityList({ entries }: { readonly entries: ReadonlyArray<TimelineEntry> }) {
-  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  return (
-    <ol ref={scrollToNewest} className="m-0 flex list-none flex-col gap-3 p-0">
-      {entries.map((entry) => (
-        <ActivityRow key={entry.id} entry={entry} timestampFormat={timestampFormat} />
-      ))}
-    </ol>
+      </div>
+    </li>
   );
 }
 
-function ResultMarkdown({
+function ActivityList({
+  threadRef,
+  notice,
+}: {
+  threadRef: ScopedThreadRef;
+  notice: string | null;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const items = useTimelineVisibleTurnItems(threadRef);
+  const entries = deriveTimelineEntriesFromVisibleTurnItems({
+    visibleTurnItems: items.slice(-ACTIVITY_WINDOW),
+    optimisticMessages: [],
+    resolve: m,
+  })
+    .filter(
+      (entry) =>
+        entry.kind === "message" ||
+        entry.kind === "work" ||
+        entry.kind === "sent-message" ||
+        entry.kind === "proposed-plan",
+    )
+    .slice(-ACTIVITY_ROWS)
+    .reverse();
+  return (
+    <>
+      {notice || entries.length === 0 ? (
+        <p role="status" className="text-sm text-secondary-label">
+          {notice ?? gt("No recent messages or tool calls.")}
+        </p>
+      ) : null}
+      {entries.length > 0 ? (
+        <ol aria-label={gt("Activity")} className="min-w-0">
+          {entries.map((entry) => (
+            <ActivityRow
+              key={entry.id}
+              entry={entry}
+              timestampFormat={timestampFormat}
+              threadRef={threadRef}
+            />
+          ))}
+        </ol>
+      ) : null}
+    </>
+  );
+}
+
+function InspectorMarkdown({
   text,
+  onOpenThread,
+  streaming = false,
   threadRef,
   cwd,
 }: {
   readonly text: string;
+  readonly onOpenThread: (ref: ScopedThreadRef) => void;
+  readonly streaming?: boolean;
   readonly threadRef: ScopedThreadRef | null;
   readonly cwd: string | undefined;
 }) {
@@ -321,14 +360,15 @@ function ResultMarkdown({
   const long =
     text.length > RESULT_CLAMP_CHARACTERS || text.split("\n").length > RESULT_CLAMP_LINES;
   return (
-    <div className="flex flex-col items-start gap-1">
+    <div className="flex min-w-0 flex-col items-start gap-1">
       <div className={cn("w-full", long && !expanded && "line-clamp-8")}>
         <ChatMarkdown
           text={text}
           cwd={cwd}
           threadRef={threadRef ?? undefined}
           environmentId={threadRef?.environmentId}
-          isStreaming={false}
+          onFilePanelOpen={onOpenThread}
+          isStreaming={streaming}
         />
       </div>
       {long ? (
@@ -358,7 +398,12 @@ function PendingRequests({
     waiting ? environmentThreadDetails.pendingRequestsAtom(threadRef) : NO_PENDING_REQUESTS_ATOM,
   );
   if (!waiting) return null;
-  if (requests === null) return <Spinner size="sm" aria-label={gt("Loading requests")} />;
+  if (requests === null)
+    return (
+      <p role="status" className="text-sm text-secondary-label">
+        {gt("Loading requests")}
+      </p>
+    );
   const approvals = derivePendingApprovals(requests.approvals);
   const question = derivePendingUserInputs(requests.userInputs)[0];
   if (approvals.length === 0 && question === undefined) return null;
@@ -388,6 +433,7 @@ function PendingRequests({
                 cwd={shell?.worktreePath ?? undefined}
                 threadRef={threadRef}
                 environmentId={threadRef.environmentId}
+                onFilePanelOpen={onOpenThread}
                 isStreaming={false}
               />
               {entry.options.length > 0 ? (
@@ -446,13 +492,10 @@ function StopButton({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         size="sm"
         variant="destructive-outline"
         disabled={!canOperate || stopping}
+        aria-busy={stopping}
         onClick={() => void stop()}
       >
-        {stopping ? (
-          <Spinner size="xs" aria-hidden />
-        ) : (
-          <SquareIcon aria-hidden className="fill-current" />
-        )}
+        <SquareIcon aria-hidden className="fill-current" />
         <T>Stop</T>
       </Button>
       {error !== null ? (
@@ -468,104 +511,129 @@ function ThreadDetail({
   node,
   threadRef,
   tab,
+  onOpenThread,
+  metadata,
 }: {
   readonly node: CanvasNode;
   readonly threadRef: ScopedThreadRef;
   readonly tab: InspectorTab;
+  readonly metadata: ReactNode;
+  readonly onOpenThread: (ref: ScopedThreadRef) => void;
 }) {
   const gt = useGT();
-  const m = useMessages();
   const shell = useQuietThreadShell(threadRef);
   const structure = useQuietThreadProjection(threadRef)?.projection ?? null;
-  const items = useTimelineVisibleTurnItems(threadRef);
-  const checkpoints = useThreadCheckpointSummaries(threadRef);
+  const thread = shell ?? structure?.thread;
+  const project = useProject(
+    thread ? { environmentId: threadRef.environmentId, projectId: thread.projectId } : null,
+  );
   const status = useThreadStatus(threadRef);
-  const loading = structure === null && (status === "empty" || status === "synchronizing");
-
-  if (tab === "activity") {
-    const entries = deriveTimelineEntriesFromVisibleTurnItems({
-      visibleTurnItems: items.slice(-ACTIVITY_WINDOW),
-      optimisticMessages: [],
-      resolve: m,
-    })
-      .filter((entry) => entry.kind === "message" || entry.kind === "work")
-      .slice(-ACTIVITY_ROWS);
-    if (entries.length === 0) {
-      return loading ? (
-        <Spinner size="sm" aria-label={gt("Loading activity")} />
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          <T>Nothing has happened here yet.</T>
-        </p>
-      );
-    }
-    return <ActivityList entries={entries} />;
-  }
-
-  if (tab === "changes") {
-    const changed = checkpoints.filter((checkpoint) => checkpoint.files.length > 0).toReversed();
+  const error = useThreadError(threadRef);
+  const notice =
+    error ??
+    (status === "deleted"
+      ? gt("Thread unavailable")
+      : structure === null && (status === "empty" || status === "synchronizing")
+        ? gt("Loading…")
+        : null);
+  if (tab === "activity") return <ActivityList threadRef={threadRef} notice={notice} />;
+  if (tab === "changes")
     return (
-      <>
-        <dl className="m-0 flex flex-col gap-1.5">
-          <Fact label={gt("Branch")}>{shell?.branch ?? gt("Project default")}</Fact>
-          {shell?.worktreePath ? <Fact label={gt("Worktree")}>{shell.worktreePath}</Fact> : null}
-          {shell?.linkedPullRequest ? (
-            <Fact label={gt("Pull request")}>{`#${shell.linkedPullRequest.number}`}</Fact>
-          ) : null}
-        </dl>
-        {changed.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            {loading ? <T>Loading changes</T> : <T>This agent has not changed any files.</T>}
-          </p>
-        ) : (
-          changed.slice(0, 5).map((checkpoint) => (
-            <Section
-              key={checkpoint.checkpointRef}
-              title={gt("Turn {number}", { number: checkpoint.checkpointTurnCount })}
-            >
-              <ul className="m-0 flex list-none flex-col gap-1 p-0">
-                {checkpoint.files.map((file) => (
-                  <li key={file.path} className="flex items-baseline gap-2 text-xs">
-                    <span className="min-w-0 flex-1 truncate font-mono text-foreground">
-                      {file.path}
-                    </span>
-                    <span className="shrink-0 text-diff-addition-foreground tabular-nums">{`+${file.additions}`}</span>
-                    <span className="shrink-0 text-diff-deletion-foreground tabular-nums">{`-${file.deletions}`}</span>
-                  </li>
-                ))}
-              </ul>
-            </Section>
-          ))
-        )}
-      </>
+      <InspectorChanges threadRef={threadRef} detailNotice={notice} onOpenThread={onOpenThread} />
     );
-  }
-
   const latestRequest =
     node.task ?? structure?.messages.findLast((message) => message.role === "user")?.text ?? null;
-  const latestReply = shell?.source.latestVisibleMessage;
+  const plan = findLatestTaskList(structure);
+  const message = structure?.messages.at(-1);
+  const latestReply = message ?? shell?.source.latestVisibleMessage;
+  const streamingItem =
+    node.result === null && message?.role === "assistant" && message.streaming
+      ? structure?.visibleTurnItems.findLast(
+          ({ item }) =>
+            item.type === "assistant_message" && item.streaming && item.messageId === message.id,
+        )
+      : undefined;
   const result =
     node.result ?? (latestReply?.role === "assistant" ? latestReply.text : null) ?? null;
   return (
     <Overview
       node={node}
       task={latestRequest}
+      notice={notice}
+      metadata={metadata}
+      steps={plan && <ThreadDetailsTasks plan={plan} compact={false} />}
       result={result}
       threadRef={threadRef}
-      cwd={shell?.worktreePath ?? undefined}
+      cwd={thread?.worktreePath ?? project?.workspaceRoot}
+      streamingItemId={streamingItem?.item.id}
+      onOpenThread={onOpenThread}
     />
+  );
+}
+
+function OverviewOutput({
+  node,
+  initialResult,
+  threadRef,
+  cwd,
+  streamingItemId,
+  onOpenThread,
+}: {
+  node: CanvasNode;
+  initialResult: string | null;
+  threadRef: ScopedThreadRef | null;
+  cwd: string | undefined;
+  streamingItemId: string | undefined;
+  onOpenThread: (ref: ScopedThreadRef) => void;
+}) {
+  const gt = useGT();
+  const result = useAssistantMessageText(threadRef, streamingItemId) ?? initialResult;
+  return (
+    <>
+      {node.progress && node.progress !== result ? (
+        <Section title={gt("Progress")}>
+          <InspectorMarkdown
+            text={node.progress}
+            threadRef={threadRef}
+            cwd={cwd}
+            onOpenThread={onOpenThread}
+          />
+        </Section>
+      ) : null}
+      {result && result !== node.error ? (
+        <Section title={node.result || node.state === "done" ? gt("Result") : gt("Latest reply")}>
+          <InspectorMarkdown
+            text={result}
+            streaming={streamingItemId !== undefined}
+            threadRef={threadRef}
+            cwd={cwd}
+            onOpenThread={onOpenThread}
+          />
+        </Section>
+      ) : null}
+    </>
   );
 }
 
 function Overview({
   node,
+  onOpenThread,
+  streamingItemId,
   task,
   result,
+  metadata,
+  steps,
+  notice,
   threadRef,
   cwd,
 }: {
   readonly node: CanvasNode;
   readonly task: string | null;
+  readonly onOpenThread: (ref: ScopedThreadRef) => void;
+  readonly streamingItemId?: string | undefined;
+  readonly metadata: ReactNode;
+  readonly notice?: string | null;
+  readonly steps?: ReactNode;
   readonly result: string | null;
   readonly threadRef: ScopedThreadRef | null;
   readonly cwd: string | undefined;
@@ -588,25 +656,28 @@ function Overview({
           <p className="text-sm wrap-anywhere text-error-foreground">{node.error}</p>
         </Section>
       ) : null}
-      {result ? (
-        <Section title={gt("Result")}>
-          <ResultMarkdown text={result} threadRef={threadRef} cwd={cwd} />
-        </Section>
-      ) : null}
       <Section title={gt("Current task")}>
         {task ? (
-          <Prose text={task} clamp />
+          <InspectorMarkdown
+            text={task}
+            threadRef={threadRef}
+            cwd={cwd}
+            onOpenThread={onOpenThread}
+          />
         ) : (
-          <p className="text-sm text-muted-foreground">
-            <T>No request yet.</T>
-          </p>
+          <p className="text-sm text-secondary-label">{notice ?? gt("No request yet.")}</p>
         )}
       </Section>
-      {node.progress ? (
-        <Section title={gt("Progress")}>
-          <Prose text={node.progress} clamp />
-        </Section>
-      ) : null}
+      {steps}
+      <OverviewOutput
+        node={node}
+        initialResult={result}
+        threadRef={threadRef}
+        cwd={cwd}
+        streamingItemId={streamingItemId}
+        onOpenThread={onOpenThread}
+      />
+      {metadata}
     </>
   );
 }
@@ -655,6 +726,14 @@ export function AgentInspector({
   const { entry, modelLabel } = canvasNodeProvider(node, entries);
   const canStop = threadRef !== null && canStopFromInspector(node);
 
+  const metadata =
+    entry || modelLabel ? (
+      <dl className="grid gap-2 border-t border-border pt-4">
+        {entry ? <Fact label={gt("Provider")}>{entry.displayName}</Fact> : null}
+        {modelLabel ? <Fact label={gt("Model")}>{modelLabel}</Fact> : null}
+      </dl>
+    ) : null;
+
   return (
     <aside
       ref={(host) => {
@@ -666,7 +745,7 @@ export function AgentInspector({
       }}
       aria-label={gt("Agent inspector")}
       className={cn(
-        "flex w-(--resizable-width) max-w-full min-w-0 shrink-0 flex-col border-l border-border bg-card",
+        "flex min-h-0 w-(--resizable-width) max-w-full min-w-0 shrink-0 flex-col border-l border-border bg-card text-foreground",
         overlay ? "absolute inset-y-0 right-0 z-20" : "relative",
       )}
       style={{ [RESIZABLE_WIDTH_PROPERTY]: `${width}px` } as CSSProperties}
@@ -702,20 +781,31 @@ export function AgentInspector({
           setWidth(nextWidth);
         }}
       />
-      <header className="flex flex-col gap-3 border-b border-border p-4">
+      <header className="flex max-h-[44%] shrink-0 flex-col gap-3 overflow-y-auto p-4">
         <div className="flex items-start gap-3">
           <span className="flex size-9 shrink-0 items-center justify-center rounded-full border border-border bg-background">
             <CanvasNodeIdentity node={node} entries={entries} />
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
-            <h2 className="truncate text-sm font-medium text-foreground">{node.title}</h2>
-            <span className="truncate text-xs text-muted-foreground">
-              {m(KIND_LABELS[node.kind])}
-            </span>
+            <h2 className="line-clamp-2 text-base leading-snug font-semibold wrap-anywhere text-foreground">
+              {node.title}
+            </h2>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <span className="text-secondary-label">{m(KIND_LABELS[node.kind])}</span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 font-medium",
+                  CANVAS_STATE_TEXT_CLASS[node.state],
+                )}
+              >
+                <span aria-hidden className="size-1.5 rounded-full bg-current" />
+                {m(CANVAS_STATE_LABELS[node.state])}
+              </span>
+            </div>
           </div>
           <Button
             variant="ghost"
-            size="icon-xs"
+            size="icon-sm"
             aria-label={gt("Close inspector")}
             onClick={onClose}
           >
@@ -723,15 +813,6 @@ export function AgentInspector({
           </Button>
         </div>
         <InspectorNowLine node={node} />
-        <dl className="m-0 flex flex-col gap-1.5">
-          <Fact label={gt("Status")}>
-            <span className={CANVAS_STATE_TEXT_CLASS[node.state]}>
-              {m(CANVAS_STATE_LABELS[node.state])}
-            </span>
-          </Fact>
-          {entry ? <Fact label={gt("Provider")}>{entry.displayName}</Fact> : null}
-          {modelLabel ? <Fact label={gt("Model")}>{modelLabel}</Fact> : null}
-        </dl>
         {threadRef !== null || canFocus ? (
           <div className="flex flex-wrap gap-2">
             {threadRef !== null ? (
@@ -749,10 +830,14 @@ export function AgentInspector({
             {canStop ? <StopButton key={node.key} threadRef={threadRef} /> : null}
           </div>
         ) : null}
-        {threadRef !== null ? (
+      </header>
+      {threadRef !== null ? (
+        <div className="border-y border-border px-4 py-2">
           <ToggleGroup
             aria-label={gt("Inspector section")}
             variant="segmented"
+            size="default"
+            className="w-full"
             value={[tab]}
             onValueChange={(next) => {
               const value = TABS.find((candidate) => candidate.value === next[0]);
@@ -760,15 +845,15 @@ export function AgentInspector({
             }}
           >
             {TABS.map((option) => (
-              <Toggle key={option.value} value={option.value}>
+              <Toggle className="flex-1" key={option.value} value={option.value}>
                 {m(option.label)}
               </Toggle>
             ))}
           </ToggleGroup>
-        ) : null}
-      </header>
-      <ScrollArea className="min-h-0 flex-1" scrollFade>
-        <div className="flex flex-col gap-4 p-4">
+        </div>
+      ) : null}
+      <ScrollArea key={tab} className="min-h-0 flex-1">
+        <div className="flex min-w-0 flex-col gap-5 p-4">
           {threadRef !== null ? (
             <>
               <PendingRequests
@@ -777,15 +862,23 @@ export function AgentInspector({
                 threadRef={threadRef}
                 onOpenThread={onOpenThread}
               />
-              <ThreadDetail node={node} threadRef={threadRef} tab={tab} />
+              <ThreadDetail
+                node={node}
+                threadRef={threadRef}
+                tab={tab}
+                metadata={metadata}
+                onOpenThread={onOpenThread}
+              />
             </>
           ) : (
             <Overview
               node={node}
               task={node.task}
+              metadata={metadata}
               result={node.result}
               threadRef={null}
               cwd={undefined}
+              onOpenThread={onOpenThread}
             />
           )}
         </div>

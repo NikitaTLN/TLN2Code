@@ -252,6 +252,7 @@ interface ChatMarkdownProps {
   /** Folders the agent worked in before writing `text`, the latest first; read when a link opens. */
   agentDirectories?: (() => ReadonlyArray<string>) | undefined;
   threadRef?: ScopedThreadRef | undefined;
+  onFilePanelOpen?: ((ref: ScopedThreadRef) => void) | undefined;
   pullRequestPanelRef?: ScopedThreadRef | undefined;
   environmentId?: EnvironmentId | undefined;
   onTaskListChange?: ((input: { markerOffset: number; checked: boolean }) => void) | undefined;
@@ -589,6 +590,7 @@ function useChatMarkdownState(
     agentDirectories,
     threadRef,
     pullRequestPanelRef,
+    onFilePanelOpen,
     environmentId: explicitEnvironmentId,
     onTaskListChange,
     isStreaming = false,
@@ -666,6 +668,11 @@ function useChatMarkdownState(
   const canUseShellActions =
     canOperateHost &&
     canUseMarkdownFileShellActions(environmentId, remoteOpen.state.mode, remoteOpen.isResolved);
+  const openPanelFile = (path: string, line?: number) => {
+    if (!threadRef) return;
+    useRightPanelStore.getState().openFile(threadRef, path, line);
+    onFilePanelOpen?.(threadRef);
+  };
   const openMarkdownMedia = (
     source: string,
     resolvedFilePath?: string,
@@ -682,9 +689,7 @@ function useChatMarkdownState(
       httpBaseUrl:
         environmentId === null ? undefined : readPreparedConnection(environmentId)?.httpBaseUrl,
       createAssetUrl,
-      onOpenFile: threadRef
-        ? (path) => useRightPanelStore.getState().openFile(threadRef, path)
-        : undefined,
+      onOpenFile: threadRef ? openPanelFile : undefined,
     }).then(
       (preview) => {
         if (preview && mediaRequestId.current === requestId) {
@@ -976,15 +981,12 @@ function useChatMarkdownState(
         (project) => project.environmentId === environmentId && project.id === shell?.projectId,
       )?.workspaceRoot;
     const openAt = (path: string) =>
-      useRightPanelStore
-        .getState()
-        .openFile(
-          threadRef,
-          cwd && panelRoot !== undefined && cwd !== panelRoot
-            ? resolveWorkspaceFilePath(path, cwd)
-            : path,
-          fileLinkMeta.line,
-        );
+      openPanelFile(
+        cwd && panelRoot !== undefined && cwd !== panelRoot
+          ? resolveWorkspaceFilePath(path, cwd)
+          : path,
+        fileLinkMeta.line,
+      );
     if (
       fileLinkMeta.workspaceLookupPath === null ||
       !cwd ||
@@ -1145,6 +1147,7 @@ function useChatMarkdownState(
     openExternalLink,
     openExternalLinkInPreview,
     openMarkdownMedia,
+    openPanelFile,
     projects,
     issueProjects,
     issueTrackers,
@@ -1676,6 +1679,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
   img: function MarkdownImage({ node, title, src, alt, ...props }) {
     const {
       expandMedia,
+      openPanelFile,
       cwd,
       environmentId,
       sourceControlMedia,
@@ -1730,7 +1734,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
                   threadId: threadRef.threadId,
                   path: filePath,
                 },
-                onOpen: () => useRightPanelStore.getState().openFile(threadRef, filePath),
+                onOpen: () => openPanelFile(filePath),
               }
             : imageSource._tag === "Direct"
               ? { src: resolveProtocolRelativeMediaUrl(imageSource.uri) }

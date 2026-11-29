@@ -39,6 +39,8 @@ const DEFAULT_SELECTION: DiffPanelSelection = { kind: "branch", baseRef: null };
 interface DiffPanelStoreState {
   byThreadKey: Record<string, DiffPanelSelection>;
   branchBaseRefByThreadKey: Record<string, string | null>;
+  gitRepositoryPathByThreadKey: Record<string, string | null>;
+  selectGitRepository: (ref: ScopedThreadRef, path: string | null) => void;
   selectGitScope: (ref: ScopedThreadRef, scope: "branch" | "unstaged") => void;
   selectBranchBaseRef: (ref: ScopedThreadRef, baseRef: string | null) => void;
   selectToolCall: (ref: ScopedThreadRef, target: ToolCallDiffTarget) => void;
@@ -69,6 +71,21 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
     (set) => ({
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
+      gitRepositoryPathByThreadKey: {},
+      selectGitRepository: (ref, path) =>
+        set((state) => {
+          const key = scopedThreadKey(ref);
+          if ((state.gitRepositoryPathByThreadKey[key] ?? null) === path) return state;
+          const previous = state.byThreadKey[key];
+          // A commit or comparison base belongs to the repository being left.
+          return {
+            gitRepositoryPathByThreadKey: { ...state.gitRepositoryPathByThreadKey, [key]: path },
+            branchBaseRefByThreadKey: { ...state.branchBaseRefByThreadKey, [key]: null },
+            ...(previous?.kind === "commit" || previous?.kind === "branch"
+              ? { byThreadKey: { ...state.byThreadKey, [key]: DEFAULT_SELECTION } }
+              : {}),
+          };
+        }),
       selectGitScope: (ref, scope) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
@@ -191,7 +208,9 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
           const { [threadKey]: _removed, ...byThreadKey } = state.byThreadKey;
           const { [threadKey]: _removedBaseRef, ...branchBaseRefByThreadKey } =
             state.branchBaseRefByThreadKey;
-          return { byThreadKey, branchBaseRefByThreadKey };
+          const { [threadKey]: _repo, ...gitRepositoryPathByThreadKey } =
+            state.gitRepositoryPathByThreadKey;
+          return { byThreadKey, branchBaseRefByThreadKey, gitRepositoryPathByThreadKey };
         }),
     }),
     {
@@ -202,6 +221,7 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
       ),
       partialize: (state) => ({
         byThreadKey: state.byThreadKey,
+        gitRepositoryPathByThreadKey: state.gitRepositoryPathByThreadKey,
         branchBaseRefByThreadKey: state.branchBaseRefByThreadKey,
       }),
     },
