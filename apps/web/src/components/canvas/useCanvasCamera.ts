@@ -26,6 +26,7 @@ const CENTER_MIN_ZOOM = 0.85;
 export interface CanvasFrame {
   readonly all: CanvasBounds;
   readonly focus: CanvasBounds;
+  readonly expanded?: CanvasBounds | null;
 }
 
 interface Camera {
@@ -36,6 +37,33 @@ interface Camera {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const wrap = (value: number, size: number) => ((value % size) + size) % size;
+
+export function resolveCanvasFit(target: CanvasFrame, viewport: { width: number; height: number }) {
+  const availableWidth = Math.max(120, viewport.width - FIT_PADDING.x * 2);
+  const availableHeight = Math.max(120, viewport.height - FIT_PADDING.top - FIT_PADDING.bottom);
+  const fitScale = (bounds: CanvasBounds) =>
+    Math.min(
+      availableWidth / (bounds.maxX - bounds.minX),
+      availableHeight / (bounds.maxY - bounds.minY),
+    );
+  const overviewFits = fitScale(target.all) >= OVERVIEW_MIN_ZOOM;
+  let bounds = overviewFits ? target.all : target.focus;
+  if (!overviewFits && target.expanded) {
+    const context = {
+      minX: Math.min(target.focus.minX, target.expanded.minX),
+      minY: Math.min(target.focus.minY, target.expanded.minY),
+      maxX: Math.max(target.focus.maxX, target.expanded.maxX),
+      maxY: Math.max(target.focus.maxY, target.expanded.maxY),
+    };
+    bounds = fitScale(context) >= OVERVIEW_MIN_ZOOM ? context : target.expanded;
+  }
+  const k = clamp(fitScale(bounds), MIN_ZOOM, 1);
+  return {
+    k,
+    x: viewport.width / 2 - ((bounds.minX + bounds.maxX) / 2) * k,
+    y: FIT_PADDING.top + availableHeight / 2 - ((bounds.minY + bounds.maxY) / 2) * k,
+  };
+}
 
 /** The camera's zoom in whole percent, for a readout that renders without the page. */
 export interface CanvasZoomStore {
@@ -130,31 +158,13 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
     zoom.set(Math.round(next.k * 100));
   };
 
-  const fitScale = (bounds: CanvasBounds, rect: DOMRect) =>
-    Math.min(
-      Math.max(120, rect.width - FIT_PADDING.x * 2) / (bounds.maxX - bounds.minX),
-      Math.max(120, rect.height - FIT_PADDING.top - FIT_PADDING.bottom) /
-        (bounds.maxY - bounds.minY),
-    );
-
-  /** Shows every agent when that stays legible, and the orchestrator's own hierarchy when not. */
+  /** Fits the overview when legible, then prioritizes the explicitly expanded branch. */
   const fit = (target: CanvasFrame, glide: boolean) => {
     const viewport = viewportRef.current;
     if (!viewport) return;
     fitted.current = target;
     following.current = true;
-    const rect = viewport.getBoundingClientRect();
-    const bounds = fitScale(target.all, rect) >= OVERVIEW_MIN_ZOOM ? target.all : target.focus;
-    const k = clamp(fitScale(bounds, rect), MIN_ZOOM, 1);
-    const availableHeight = Math.max(120, rect.height - FIT_PADDING.top - FIT_PADDING.bottom);
-    apply(
-      {
-        k,
-        x: rect.width / 2 - ((bounds.minX + bounds.maxX) / 2) * k,
-        y: FIT_PADDING.top + availableHeight / 2 - ((bounds.minY + bounds.maxY) / 2) * k,
-      },
-      glide,
-    );
+    apply(resolveCanvasFit(target, viewport.getBoundingClientRect()), glide);
   };
 
   const zoomAt = (factor: number, clientX?: number, clientY?: number, glide = false) => {

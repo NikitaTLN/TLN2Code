@@ -9,11 +9,13 @@ import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/co
 import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { ArrowUpRightIcon, CrosshairIcon, SquareIcon, XIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 
 import { useNowMinute } from "~/hooks/useNowMinute";
+import { RESIZABLE_WIDTH_PROPERTY, useResizableWidth } from "~/hooks/useResizableWidth";
 import { useClientSettings } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import {
   derivePendingApprovals,
@@ -36,6 +38,7 @@ import { formatElapsedDurationLabel, formatShortTimestamp } from "~/timestampFor
 
 import ChatMarkdown from "../ChatMarkdown";
 import { ThreadApprovalCard } from "../chat/ChildThreadApprovals";
+import { RightPanelResizeHandle } from "../preview/RightPanelResizeHandle";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { Spinner } from "../ui/spinner";
@@ -71,6 +74,10 @@ const ACTIVITY_ROWS = 40;
 const RESULT_CLAMP_LINES = 8;
 const RESULT_CLAMP_CHARACTERS = 640;
 const NOW_LINE_MAX = 160;
+const DEFAULT_INSPECTOR_WIDTH = 384;
+const MIN_INSPECTOR_WIDTH = 280;
+const MAX_INSPECTOR_WIDTH = 720;
+const MIN_CANVAS_WIDTH = 320;
 
 const NO_PENDING_REQUESTS_ATOM = Atom.make<PendingThreadRequests | null>(null);
 
@@ -631,6 +638,18 @@ export function AgentInspector({
   const gt = useGT();
   const m = useMessages();
   const [chosenTab, setChosenTab] = useState<InspectorTab>("overview");
+  // Read saved widths at the full bounds until the workspace has been measured.
+  const [workspaceWidth, setWorkspaceWidth] = useState(MAX_INSPECTOR_WIDTH + MIN_CANVAS_WIDTH);
+  const overlay = workspaceWidth < DEFAULT_INSPECTOR_WIDTH + MIN_CANVAS_WIDTH;
+  const maxWidth = Math.min(MAX_INSPECTOR_WIDTH, workspaceWidth - (overlay ? 0 : MIN_CANVAS_WIDTH));
+  const minWidth = Math.min(MIN_INSPECTOR_WIDTH, maxWidth);
+  const { width, setWidth, handlers } = useResizableWidth({
+    storageKey: "t3code.canvasInspectorWidth",
+    defaultWidth: DEFAULT_INSPECTOR_WIDTH,
+    minWidth,
+    maxWidth,
+    edge: "left",
+  });
   const threadRef = node.threadRef;
   const tab = threadRef === null ? "overview" : chosenTab;
   const { entry, modelLabel } = canvasNodeProvider(node, entries);
@@ -638,9 +657,51 @@ export function AgentInspector({
 
   return (
     <aside
+      ref={(host) => {
+        const row = host?.parentElement;
+        if (!row) return;
+        const measure = () => setWorkspaceWidth(row.clientWidth);
+        measure();
+        return observeResize(row, measure);
+      }}
       aria-label={gt("Agent inspector")}
-      className="flex w-96 max-w-full shrink-0 flex-col border-l border-border bg-card max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-20"
+      className={cn(
+        "flex w-(--resizable-width) max-w-full min-w-0 shrink-0 flex-col border-l border-border bg-card",
+        overlay ? "absolute inset-y-0 right-0 z-20" : "relative",
+      )}
+      style={{ [RESIZABLE_WIDTH_PROPERTY]: `${width}px` } as CSSProperties}
     >
+      <RightPanelResizeHandle
+        handlers={handlers}
+        label={gt("Resize agent inspector")}
+        tabIndex={0}
+        aria-valuenow={width}
+        aria-valuemin={minWidth}
+        aria-valuemax={maxWidth}
+        onKeyDown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
+          let nextWidth: number;
+          switch (event.key) {
+            case "ArrowLeft":
+              nextWidth = width + 16;
+              break;
+            case "ArrowRight":
+              nextWidth = width - 16;
+              break;
+            case "Home":
+              nextWidth = minWidth;
+              break;
+            case "End":
+              nextWidth = maxWidth;
+              break;
+            default:
+              return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          setWidth(nextWidth);
+        }}
+      />
       <header className="flex flex-col gap-3 border-b border-border p-4">
         <div className="flex items-start gap-3">
           <span className="flex size-9 shrink-0 items-center justify-center rounded-full border border-border bg-background">

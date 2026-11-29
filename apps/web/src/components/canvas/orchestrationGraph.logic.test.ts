@@ -26,6 +26,7 @@ import {
   type CanvasSubagentRecord,
   type CanvasThreadShell,
 } from "./orchestrationGraph.logic";
+import { resolveCanvasFit } from "./useCanvasCamera";
 
 const environmentId = EnvironmentId.make("env-local");
 const projectId = ProjectId.make("project-1");
@@ -488,6 +489,57 @@ describe("layoutCanvasGraph", () => {
       positions,
     });
     expect(unfolded.nodes.get(childKey)).toMatchObject(positions[childKey]!);
+  });
+
+  it("frames expanded history in a satellite even when the overview cannot fit at a readable scale", () => {
+    const focusKey = keyOf("lead");
+    const satelliteKey = keyOf("satellite");
+    const graph = graphOf(
+      [
+        shell("lead", { status: "running" }),
+        shell("satellite", { status: "running", commandedAt: "2026-01-03T00:00:00.000Z" }),
+        shell("other", { status: "running" }),
+        shell("old-a", { parent: "satellite", status: "completed" }),
+        shell("old-b", { parent: "satellite", status: "completed" }),
+      ],
+      focusKey,
+    );
+    const expandedKey = graph.children.get(satelliteKey)![0]!;
+    expect(graph.nodes.get(expandedKey)?.kind).toBe("earlier");
+    const collapsed = resolveCollapsedKeys(
+      graph,
+      focusKey,
+      new Map([
+        [satelliteKey, false],
+        [expandedKey, false],
+      ]),
+    );
+    const layout = layoutCanvasGraph(graph, { focusKey, collapsed, expandedKey });
+    const viewport = { width: 780, height: 650 };
+    const fit = resolveCanvasFit(
+      { all: layout.bounds, focus: layout.focusBounds, expanded: layout.expandedBounds },
+      viewport,
+    );
+
+    expect(fit.k).toBeGreaterThanOrEqual(0.62);
+    for (const key of [expandedKey, keyOf("old-a"), keyOf("old-b")]) {
+      const node = layout.nodes.get(key)!;
+      expect(node.x * fit.k + fit.x).toBeGreaterThan(0);
+      expect(node.x * fit.k + fit.x).toBeLessThan(viewport.width);
+      expect(node.y * fit.k + fit.y).toBeGreaterThan(0);
+      expect(node.y * fit.k + fit.y).toBeLessThan(viewport.height - 196);
+    }
+
+    const movedKey = keyOf("old-a");
+    const moved = { x: layout.nodes.get(movedKey)!.x, y: layout.expandedBounds!.maxY + 100 };
+    const movedLayout = layoutCanvasGraph(graph, {
+      focusKey,
+      collapsed,
+      expandedKey,
+      positions: { [movedKey]: moved },
+    });
+    expect(movedLayout.expandedBounds!.maxY).toBeGreaterThan(moved.y);
+    expect(movedLayout.focusBounds).toEqual(layout.focusBounds);
   });
 
   const lead = shell("lead", { status: "running", commandedAt: "2026-01-01T00:00:00.000Z" });
