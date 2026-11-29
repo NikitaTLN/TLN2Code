@@ -15,12 +15,14 @@ import {
   derivePendingThreadRequests,
   seedUserInputDraftAnswers,
   userInputDraftKey,
+  type PendingThreadRequests,
 } from "@t3tools/client-runtime/state/thread-requests";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState, type RefObject, type SetStateAction } from "react";
+import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import {
   type ComposerThreadDraftState,
@@ -61,7 +63,6 @@ import {
 } from "../../session-logic";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
 
@@ -71,6 +72,18 @@ const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnsw
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
 const NO_PENDING_APPROVALS: ReturnType<typeof derivePendingApprovals> = [];
 const NO_PENDING_USER_INPUTS: ReturnType<typeof derivePendingUserInputs> = [];
+const usePendingResponses = create<ReadonlySet<string>>(() => new Set());
+
+function claimPendingResponse(key: string) {
+  const current = usePendingResponses.getState();
+  if (current.has(key)) return null;
+  usePendingResponses.setState(new Set(current).add(key), true);
+  return () => {
+    const next = new Set(usePendingResponses.getState());
+    next.delete(key);
+    usePendingResponses.setState(next, true);
+  };
+}
 
 interface PendingUserInputDraftScope {
   readonly environmentId: EnvironmentId;
@@ -272,21 +285,35 @@ function makePendingCustomAnswerSetter(input: {
   };
 }
 
-export function usePendingThreadRequests(input: {
+interface PendingThreadRequestActionsInput {
   readonly environmentId: EnvironmentId;
   readonly activeThreadId: ThreadId | null;
-  readonly serverProjection: ThreadStructure | null;
   readonly supportsQuestionAttachments: boolean;
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly setComposerDraftPrompt: (target: ScopedThreadRef | DraftId, prompt: string) => void;
-  readonly promptRef: { current: string };
-  readonly composerRef: RefObject<ChatComposerHandle | null>;
+  readonly promptRef?: { current: string };
+  readonly composerRef?: RefObject<ChatComposerHandle | null>;
   readonly setThreadError: (threadId: ThreadId, error: string | null) => void;
-}) {
+}
+
+export function usePendingThreadRequests(
+  input: PendingThreadRequestActionsInput & { readonly serverProjection: ThreadStructure | null },
+) {
+  const { serverProjection, activeThreadId } = input;
+  const pendingRequests =
+    serverProjection !== null && serverProjection.thread.id === activeThreadId
+      ? derivePendingThreadRequests(serverProjection)
+      : NO_PENDING_REQUESTS;
+  return usePendingThreadRequestActions(input, pendingRequests);
+}
+
+export function usePendingThreadRequestActions(
+  input: PendingThreadRequestActionsInput,
+  pendingRequests: PendingThreadRequests,
+) {
   const {
     environmentId,
     activeThreadId,
-    serverProjection,
     supportsQuestionAttachments,
     composerDraftTarget,
     setComposerDraftPrompt,
@@ -300,10 +327,9 @@ export function usePendingThreadRequests(input: {
   const respondToThreadUserInput = useOrchestrationCommand(threadEnvironment.respondToUserInput, {
     reportFailure: false,
   });
-  const dismissThreadUserInput = useAtomCommand(threadEnvironment.dismissUserInput, {
+  const dismissThreadUserInput = useOrchestrationCommand(threadEnvironment.dismissUserInput, {
     reportFailure: false,
   });
-  const userInputResponsesInFlight = useRef(new Set<string>());
   // In the order the text went into the thread draft, which is how a copy is found again.
   const displacedAnswers = useRef<
     Array<{ readonly draft: string; readonly key: string; readonly text: string }>
@@ -314,15 +340,8 @@ export function usePendingThreadRequests(input: {
       ? composerDraftTarget
       : `${composerDraftTarget.environmentId}:${composerDraftTarget.threadId}`;
   const [respondingRequestIds, setRespondingRequestIds] = useState<RuntimeRequestId[]>([]);
-  const [respondingUserInputRequestIds, setRespondingUserInputRequestIds] = useState<
-    RuntimeRequestId[]
-  >([]);
   const setPendingUserInputAnswersByRequestId = usePendingUserInputAnswers.setState;
   const setPendingUserInputQuestionIndexByRequestId = usePendingUserInputQuestionIndex.setState;
-  const pendingRequests =
-    serverProjection !== null && serverProjection.thread.id === activeThreadId
-      ? derivePendingThreadRequests(serverProjection)
-      : NO_PENDING_REQUESTS;
   // The projection changes on every streamed event, so shared empties keep the
   // composer and approval panel from re-rendering while nothing is pending.
   const pendingApprovals =
@@ -345,10 +364,11 @@ export function usePendingThreadRequests(input: {
     activePendingUserInput,
     supportsQuestionAttachments,
   };
-  const activePendingIsResponding = activePendingUserInput
-    ? activePendingUserInput.responseCapability === "not_resumable" ||
-      respondingUserInputRequestIds.includes(activePendingUserInput.requestId)
-    : false;
+  const activePendingResponseInFlight = usePendingResponses((keys) =>
+    keys.has(activePendingRequestKey),
+  );
+  const activePendingIsResponding =
+    activePendingUserInput?.responseCapability === "not_resumable" || activePendingResponseInFlight;
   const activePendingApproval = pendingApprovals[0] ?? null;
 
   const onRespondToApproval = async (
@@ -396,14 +416,10 @@ export function usePendingThreadRequests(input: {
       return;
     const pendingInput = pendingUserInputs.find((input) => input.requestId === requestId);
     if (!pendingInput || pendingInput.responseCapability === "not_resumable") return;
-    const responseKey = JSON.stringify([environmentId, activeThreadId, requestId]);
-    if (userInputResponsesInFlight.current.has(responseKey)) return;
-    userInputResponsesInFlight.current.add(responseKey);
     const answerDraftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
+    const release = claimPendingResponse(answerDraftKey);
+    if (!release) return;
     const answerDraftBeforePreparation = usePendingUserInputAnswers.getState()[answerDraftKey];
-    setRespondingUserInputRequestIds((existing) =>
-      existing.includes(requestId) ? existing : [...existing, requestId],
-    );
     const prepareAndRespond = async () => {
       const attachmentsByQuestionId = new Map<string, UserInputAttachments[string]>();
       const providerAnswers = { ...answers };
@@ -493,22 +509,23 @@ export function usePendingThreadRequests(input: {
       }
       return result;
     };
-    return prepareAndRespond().finally(() => {
-      userInputResponsesInFlight.current.delete(responseKey);
-      setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
-    });
+    return prepareAndRespond().finally(release);
   };
 
   const onDismissUserInput = async (requestId: RuntimeRequestId) => {
-    if (!activeThreadId) return;
+    if (!activeThreadId || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+      return;
+    if (!pendingUserInputs.some((entry) => entry.requestId === requestId && entry.dismissible))
+      return;
 
-    setRespondingUserInputRequestIds((existing) =>
-      existing.includes(requestId) ? existing : [...existing, requestId],
+    const release = claimPendingResponse(
+      userInputDraftKey(environmentId, activeThreadId, requestId),
     );
+    if (!release) return;
     const result = await dismissThreadUserInput({
       environmentId,
       input: { threadId: activeThreadId, requestId },
-    });
+    }).finally(release);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       setThreadError(
@@ -516,7 +533,6 @@ export function usePendingThreadRequests(input: {
         thrownErrorMessage(error, m) ?? m(msg("Failed to dismiss the question.")),
       );
     }
-    setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };
   const onDismissUserInputStable = useStableCallback(onDismissUserInput);
@@ -591,15 +607,15 @@ export function usePendingThreadRequests(input: {
         },
       };
     });
-    promptRef.current = "";
-    composerRef.current?.resetCursorState({ cursor: 0 });
+    if (promptRef) promptRef.current = "";
+    composerRef?.current?.resetCursorState({ cursor: 0 });
   };
   const onSelectActivePendingUserInputOptionStable = useStableCallback(
     onSelectActivePendingUserInputOption,
   );
 
   const writePrompt = useStableCallback((prompt: string) => {
-    promptRef.current = prompt;
+    if (promptRef) promptRef.current = prompt;
   });
   // Undo can put set-aside text back into the answer; left in the draft too, it is sent twice.
   const withdrawRestoredAnswer = useStableCallback((questionId: string, value: string) => {
@@ -670,6 +686,7 @@ export function usePendingThreadRequests(input: {
     activePendingApproval,
     activePendingUserInput,
     activePendingIsResponding,
+    activePendingResponseInFlight,
     respondingRequestIds,
     onRespondToApproval: onRespondToApprovalStable,
     onDismissUserInput: onDismissUserInputStable,
