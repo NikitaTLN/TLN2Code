@@ -923,6 +923,7 @@ export interface CanvasLayout {
   readonly nodes: ReadonlyMap<string, CanvasLayoutNode>;
   readonly bounds: CanvasBounds;
   readonly focusBounds: CanvasBounds;
+  readonly expandedBounds: CanvasBounds | null;
 }
 
 /** The box a node's label covers on one side, in world coordinates. */
@@ -1211,7 +1212,11 @@ function boundsOf(rects: Iterable<CanvasBounds>): CanvasBounds {
  */
 export function layoutCanvasGraph(
   graph: CanvasGraph,
-  options: { readonly focusKey: string | null; readonly collapsed: ReadonlySet<string> },
+  options: {
+    readonly focusKey: string | null;
+    readonly collapsed: ReadonlySet<string>;
+    readonly expandedKey?: string | null;
+  },
 ): CanvasLayout {
   const focusKey =
     options.focusKey !== null && graph.roots.includes(options.focusKey)
@@ -1279,15 +1284,33 @@ export function layoutCanvasGraph(
   const nodes = new Map<string, CanvasLayoutNode>();
   const all: CanvasBounds[] = [];
   const focus: CanvasBounds[] = [];
+  const expanded: CanvasBounds[] = [];
+  const expandedKeys =
+    options.expandedKey != null && !options.collapsed.has(options.expandedKey)
+      ? new Set([options.expandedKey])
+      : null;
   const focusTree = focusKey === null ? undefined : trees.get(focusKey);
+  // Trees are placed parent-first, so a visible child can inherit its parent's frame membership.
   for (const node of placed) {
     const label = labels.get(node.key)!;
     nodes.set(node.key, { ...meta.get(node.key)!, label });
     const rects = [glyphRect(node), canvasLabelRect(node.point, label, node.size)];
     all.push(...rects);
     if (focusTree?.points.has(node.key)) focus.push(...rects);
+    if (expandedKeys !== null) {
+      const parentKey = graph.nodes.get(node.key)!.parentKey;
+      if (expandedKeys.has(node.key) || (parentKey !== null && expandedKeys.has(parentKey))) {
+        expandedKeys.add(node.key);
+        expanded.push(...rects);
+      }
+    }
   }
-  return { nodes, bounds: boundsOf(all), focusBounds: boundsOf(focus) };
+  return {
+    nodes,
+    bounds: boundsOf(all),
+    focusBounds: boundsOf(focus),
+    expandedBounds: expanded.length > 0 ? boundsOf(expanded) : null,
+  };
 }
 
 export type CanvasSignal =
