@@ -58,8 +58,8 @@ import { AgentInspector } from "./AgentInspector";
 import {
   CANVAS_STATE_LABELS,
   CANVAS_STATE_TEXT_CLASS,
-  CanvasBranch,
   CanvasNodeIdentity,
+  CanvasViewport,
   CanvasVoiceContext,
   CanvasZoomReadout,
   type CanvasProviderEntries,
@@ -81,6 +81,7 @@ import {
   type CanvasGraph,
 } from "./orchestrationGraph.logic";
 import { useCanvasCamera, type CanvasFrame } from "./useCanvasCamera";
+import { useCanvasPositions } from "./useCanvasPositions";
 
 export interface CanvasSearch {
   readonly env?: string;
@@ -224,9 +225,14 @@ function CanvasWorkspace({
   const environments = useEnvironmentIdentities();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [foldOverrides, setFoldOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [expandedBranch, setExpandedBranch] = useState<{
+    readonly focusKey: string | null;
+    readonly key: string;
+  } | null>(null);
+  const { positions, moveNode } = useCanvasPositions(project.environmentId, project.id);
   const [voiceCues] = useState(createVoiceCueStore);
-  const { viewportRef, worldRef, gridRef, zoom, frame, zoomBy, centerOn, viewportHandlers } =
-    useCanvasCamera({ onBackgroundClick: () => setSelectedKey(null) });
+  const camera = useCanvasCamera({ onBackgroundClick: () => setSelectedKey(null) });
+  const { worldRef, zoom, frame, zoomBy, centerOn } = camera;
 
   const projectRef = { environmentId: project.environmentId, projectId: project.id };
   const shells = filterCanvasShells(allShells, projectRef);
@@ -254,10 +260,12 @@ function CanvasWorkspace({
   const focusRef = focusKey === null ? null : parseThreadKey(focusKey);
   const focusShell = useQuietThreadShell(focusRef);
   const collapsed = resolveCollapsedKeys(graph, focusKey, foldOverrides);
-  const layout = layoutCanvasGraph(graph, { focusKey, collapsed });
+  const expandedKey = expandedBranch?.focusKey === focusKey ? expandedBranch.key : null;
+  const layout = layoutCanvasGraph(graph, { focusKey, collapsed, expandedKey, positions });
 
   const focusOn = (key: string) => {
     const ref = parseThreadKey(key);
+    setExpandedBranch(null);
     void navigate({
       to: "/canvas",
       search: { env: project.environmentId, project: project.id, focus: ref.threadId },
@@ -308,16 +316,27 @@ function CanvasWorkspace({
 
   const selected = selectedKey === null ? null : (graph.inspectorNodes.get(selectedKey) ?? null);
   const inspectorOpen = selected !== null;
-  const { bounds, focusBounds } = layout;
-  const framed = useRef<{ readonly focus: string | null; readonly inspector: boolean } | null>(
-    null,
-  );
+  const { bounds, focusBounds, expandedBounds } = layout;
+  const framedBranch = expandedBounds === null ? null : expandedKey;
+  const expandedMinX = expandedBounds?.minX ?? 0;
+  const expandedMinY = expandedBounds?.minY ?? 0;
+  const expandedMaxX = expandedBounds?.maxX ?? 0;
+  const expandedMaxY = expandedBounds?.maxY ?? 0;
+  const framed = useRef<{
+    readonly focus: string | null;
+    readonly inspector: boolean;
+    readonly branch: string | null;
+  } | null>(null);
   const frameScene = useEffectEvent(
-    (target: CanvasFrame, key: string | null, inspector: boolean) => {
-      const first = framed.current === null;
+    (target: CanvasFrame, focus: string | null, inspector: boolean, branch: string | null) => {
+      const previous = framed.current;
+      const first = previous === null;
       const refocused =
-        first || framed.current?.focus !== key || framed.current?.inspector !== inspector;
-      framed.current = { focus: key, inspector };
+        first ||
+        previous.focus !== focus ||
+        previous.inspector !== inspector ||
+        previous.branch !== branch;
+      framed.current = { focus, inspector, branch };
       frame(target, { force: refocused, glide: !first });
     },
   );
@@ -332,9 +351,14 @@ function CanvasWorkspace({
           maxX: focusBounds.maxX,
           maxY: focusBounds.maxY,
         },
+        expanded:
+          framedBranch === null
+            ? null
+            : { minX: expandedMinX, minY: expandedMinY, maxX: expandedMaxX, maxY: expandedMaxY },
       },
       focusKey,
       inspectorOpen,
+      framedBranch,
     );
   }, [
     bounds.minX,
@@ -345,8 +369,13 @@ function CanvasWorkspace({
     focusBounds.minY,
     focusBounds.maxX,
     focusBounds.maxY,
+    expandedMinX,
+    expandedMinY,
+    expandedMaxX,
+    expandedMaxY,
     focusKey,
     inspectorOpen,
+    framedBranch,
   ]);
 
   // A node the user asked to see, centred once the render that unfolded it has committed.
@@ -411,7 +440,12 @@ function CanvasWorkspace({
     entries,
     onSelect: setSelectedKey,
     onFocus: focusOn,
-    onToggleFold: (key, fold) => setFoldOverrides((current) => new Map(current).set(key, fold)),
+    onToggleFold: (key, fold) => {
+      setFoldOverrides((current) => new Map(current).set(key, fold));
+      setExpandedBranch((current) =>
+        fold ? (current?.key === key ? null : current) : { focusKey, key },
+      );
+    },
   };
   const multipleEnvironments = new Set(projects.map((entry) => entry.environmentId)).size > 1;
   const environmentLabel = (environmentId: string) =>
@@ -495,9 +529,12 @@ function CanvasWorkspace({
             </CanvasControl>
             <CanvasControl
               label={gt("Fit agents to view")}
-              onClick={() =>
-                frame({ all: bounds, focus: focusBounds }, { force: true, glide: true })
-              }
+              onClick={() => {
+                setExpandedBranch(null);
+                if (framedBranch === null) {
+                  frame({ all: bounds, focus: focusBounds }, { force: true, glide: true });
+                }
+              }}
             >
               <ScanIcon aria-hidden />
             </CanvasControl>
@@ -505,34 +542,22 @@ function CanvasWorkspace({
         </WorkspacePageHeader>
         <div className="relative flex min-h-0 flex-1">
           <div className="relative min-w-0 flex-1">
-            <div
-              ref={viewportRef}
-              data-canvas-viewport
-              className="size-full"
-              onPointerDown={viewportHandlers.onPointerDown}
-              onPointerMove={viewportHandlers.onPointerMove}
-              onPointerUp={viewportHandlers.onPointerUp}
-              onPointerCancel={viewportHandlers.onPointerCancel}
-            >
-              <div ref={gridRef} data-canvas-grid aria-hidden />
-              <div ref={worldRef} data-canvas-world>
-                <CanvasVoiceProvider store={voiceCues}>
-                  {graph.roots.map((root) => (
-                    <CanvasBranch key={root} nodeKey={root} scene={scene} />
-                  ))}
-                </CanvasVoiceProvider>
-              </div>
-              {graph.roots.length === 0 ? (
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 pb-40 text-center">
-                  <p className="text-sm font-medium text-foreground">
-                    <T>No agents are active in this project</T>
-                  </p>
-                  <p className="max-w-sm text-sm text-muted-foreground">
-                    <T>Describe the work below to start one. Its agents appear here as they run.</T>
-                  </p>
-                </div>
-              ) : null}
-            </div>
+            <CanvasVoiceProvider store={voiceCues}>
+              <CanvasViewport camera={camera} scene={scene} onNodeMove={moveNode}>
+                {graph.roots.length === 0 ? (
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 pb-40 text-center">
+                    <p className="text-sm font-medium text-foreground">
+                      <T>No agents are active in this project</T>
+                    </p>
+                    <p className="max-w-sm text-sm text-muted-foreground">
+                      <T>
+                        Describe the work below to start one. Its agents appear here as they run.
+                      </T>
+                    </p>
+                  </div>
+                ) : null}
+              </CanvasViewport>
+            </CanvasVoiceProvider>
             <OrchestratorCommandBar
               project={project}
               orchestrator={

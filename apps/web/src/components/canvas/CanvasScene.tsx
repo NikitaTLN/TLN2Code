@@ -12,7 +12,15 @@ import {
   TriangleAlertIcon,
   WorkflowIcon,
 } from "lucide-react";
-import { createContext, use, useEffect, useRef, type CSSProperties, type RefObject } from "react";
+import {
+  createContext,
+  use,
+  useEffect,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
 import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
@@ -25,6 +33,7 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { canvasDomId, stepWorkMeter } from "./canvasSignals";
 import {
+  canvasSpoke,
   isLiveCanvasState,
   summarizeDescendants,
   type CanvasAgentState,
@@ -32,8 +41,14 @@ import {
   type CanvasLayout,
   type CanvasLayoutNode,
   type CanvasNode,
+  type CanvasPoint,
 } from "./orchestrationGraph.logic";
-import { useCanvasZoomPercent, type CanvasZoomStore } from "./useCanvasCamera";
+import {
+  useCanvasZoomPercent,
+  type CanvasZoomStore,
+  type useCanvasCamera,
+} from "./useCanvasCamera";
+import { useCanvasNodeDrag, type CanvasNodeDrag } from "./useCanvasNodeDrag";
 
 export const CANVAS_STATE_LABELS: Record<CanvasAgentState, string> = {
   working: msg("Working"),
@@ -368,9 +383,11 @@ function FoldControl({
 function AgentNode({
   nodeKey,
   scene,
+  tilt,
 }: {
   readonly nodeKey: string;
   readonly scene: CanvasSceneModel;
+  readonly tilt: number | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -385,18 +402,23 @@ function AgentNode({
   const { modelLabel } = canvasNodeProvider(node, scene.entries);
   const active = isActiveState(node.state);
   const needsUser = node.state === "approval" || node.state === "input";
+  const draggable = node.threadRef !== null;
 
   return (
     <div
       data-canvas-node={domId}
+      data-canvas-drag-key={draggable ? nodeKey : undefined}
+      data-canvas-moving={tilt !== null ? "" : undefined}
       data-kind={node.kind}
       data-state={node.state}
       data-focus={focused}
       data-selected={selected}
+      style={tilt === null ? undefined : ({ "--drag-tilt": `${tilt}deg` } as CSSProperties)}
     >
       <button
         type="button"
         data-canvas-glyph={domId}
+        data-canvas-drag-handle={draggable ? "" : undefined}
         data-canvas-interactive
         className="flex items-center justify-center text-foreground"
         aria-pressed={selected}
@@ -406,6 +428,7 @@ function AgentNode({
         })}
         onClick={() => scene.onSelect(nodeKey)}
         onDoubleClick={isRoot && !focused ? () => scene.onFocus(nodeKey) : undefined}
+        onDragStart={(event) => event.preventDefault()}
       >
         {focused ? <VoiceHalo /> : null}
         {active ? (
@@ -442,6 +465,7 @@ function AgentNode({
               render={
                 <span
                   data-canvas-title
+                  data-canvas-drag-handle={draggable ? "" : undefined}
                   className={cn(
                     "line-clamp-2 min-w-0 font-medium wrap-break-word text-foreground",
                     focused ? "text-sm" : "text-xs",
@@ -526,34 +550,48 @@ function EarlierWorkNode({
 }
 
 /** One node with its hierarchy nested inside, so a child keeps to its parent as either moves. */
-export function CanvasBranch({
+function CanvasBranch({
   nodeKey,
   scene,
+  drag,
 }: {
   readonly nodeKey: string;
   readonly scene: CanvasSceneModel;
+  readonly drag: CanvasNodeDrag | null;
 }) {
   const placement = scene.layout.nodes.get(nodeKey);
   const node = scene.graph.nodes.get(nodeKey);
   if (!placement || !node) return null;
   const children = placement.collapsed ? [] : (scene.graph.children.get(nodeKey) ?? []);
+  const moved = drag?.key === nodeKey;
+  const parentMoved = drag?.key === node.parentKey;
+  const point = moved ? drag.point : placement;
+  const parent =
+    node.parentKey === null
+      ? undefined
+      : parentMoved
+        ? drag.point
+        : scene.layout.nodes.get(node.parentKey);
+  const spoke =
+    (moved || parentMoved) && parent !== undefined ? canvasSpoke(parent, point) : placement.spoke;
   const body = (
     <>
       {children.map((child) => (
-        <CanvasBranch key={child} nodeKey={child} scene={scene} />
+        <CanvasBranch key={child} nodeKey={child} scene={scene} drag={drag} />
       ))}
       {node.kind === "earlier" ? (
         <EarlierWorkNode nodeKey={nodeKey} scene={scene} />
       ) : (
-        <AgentNode nodeKey={nodeKey} scene={scene} />
+        <AgentNode nodeKey={nodeKey} scene={scene} tilt={moved ? drag.tilt : null} />
       )}
     </>
   );
-  if (placement.spoke === null) {
+  if (spoke === null) {
     return (
       <div
         data-canvas-tree
-        style={{ "--x": `${placement.x}px`, "--y": `${placement.y}px` } as CSSProperties}
+        data-canvas-repositioning={moved ? "" : undefined}
+        style={{ "--x": `${point.x}px`, "--y": `${point.y}px` } as CSSProperties}
       >
         {body}
       </div>
@@ -562,18 +600,50 @@ export function CanvasBranch({
   return (
     <div
       data-canvas-branch={canvasDomId(nodeKey)}
+      data-canvas-repositioning={moved || parentMoved ? "" : undefined}
       data-kind={node.kind}
       data-live={isActiveState(node.state)}
       data-attention={node.state === "approval" || node.state === "input"}
       style={
         {
-          "--angle": `${placement.spoke.angle}deg`,
-          "--radius": `${placement.spoke.length}px`,
+          "--angle": `${spoke.angle}deg`,
+          "--radius": `${spoke.length}px`,
         } as CSSProperties
       }
     >
       <div data-canvas-spoke aria-hidden />
       <div data-canvas-anchor>{body}</div>
+    </div>
+  );
+}
+
+export function CanvasViewport({
+  camera: { viewportRef, gridRef, worldRef, ...camera },
+  scene,
+  onNodeMove,
+  children,
+}: {
+  readonly camera: ReturnType<typeof useCanvasCamera>;
+  readonly scene: CanvasSceneModel;
+  readonly onNodeMove: (key: string, position: CanvasPoint) => void;
+  readonly children?: ReactNode;
+}) {
+  const { drag, handlers } = useCanvasNodeDrag(camera, scene.layout, onNodeMove);
+  return (
+    <div
+      ref={viewportRef}
+      data-canvas-viewport
+      data-canvas-node-dragging={drag !== null ? "" : undefined}
+      className="size-full"
+      {...handlers}
+    >
+      <div ref={gridRef} data-canvas-grid aria-hidden />
+      <div ref={worldRef} data-canvas-world>
+        {scene.graph.roots.map((root) => (
+          <CanvasBranch key={root} nodeKey={root} scene={scene} drag={drag} />
+        ))}
+      </div>
+      {children}
     </div>
   );
 }

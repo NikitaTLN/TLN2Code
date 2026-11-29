@@ -26,6 +26,7 @@ const CENTER_MIN_ZOOM = 0.85;
 export interface CanvasFrame {
   readonly all: CanvasBounds;
   readonly focus: CanvasBounds;
+  readonly expanded?: CanvasBounds | null;
 }
 
 interface Camera {
@@ -36,6 +37,33 @@ interface Camera {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const wrap = (value: number, size: number) => ((value % size) + size) % size;
+
+export function resolveCanvasFit(target: CanvasFrame, viewport: { width: number; height: number }) {
+  const availableWidth = Math.max(120, viewport.width - FIT_PADDING.x * 2);
+  const availableHeight = Math.max(120, viewport.height - FIT_PADDING.top - FIT_PADDING.bottom);
+  const fitScale = (bounds: CanvasBounds) =>
+    Math.min(
+      availableWidth / (bounds.maxX - bounds.minX),
+      availableHeight / (bounds.maxY - bounds.minY),
+    );
+  const overviewFits = fitScale(target.all) >= OVERVIEW_MIN_ZOOM;
+  let bounds = overviewFits ? target.all : target.focus;
+  if (!overviewFits && target.expanded) {
+    const context = {
+      minX: Math.min(target.focus.minX, target.expanded.minX),
+      minY: Math.min(target.focus.minY, target.expanded.minY),
+      maxX: Math.max(target.focus.maxX, target.expanded.maxX),
+      maxY: Math.max(target.focus.maxY, target.expanded.maxY),
+    };
+    bounds = fitScale(context) >= OVERVIEW_MIN_ZOOM ? context : target.expanded;
+  }
+  const k = clamp(fitScale(bounds), MIN_ZOOM, 1);
+  return {
+    k,
+    x: viewport.width / 2 - ((bounds.minX + bounds.maxX) / 2) * k,
+    y: FIT_PADDING.top + availableHeight / 2 - ((bounds.minY + bounds.maxY) / 2) * k,
+  };
+}
 
 /** The camera's zoom in whole percent, for a readout that renders without the page. */
 export interface CanvasZoomStore {
@@ -83,6 +111,7 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
   const gridRef = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ x: 0, y: 0, k: 1 });
   const following = useRef(true);
+  const movingNode = useRef(false);
   const fitted = useRef<CanvasFrame | null>(null);
   const glideTimer = useRef<number | null>(null);
   const drag = useRef<{
@@ -129,31 +158,13 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
     zoom.set(Math.round(next.k * 100));
   };
 
-  const fitScale = (bounds: CanvasBounds, rect: DOMRect) =>
-    Math.min(
-      Math.max(120, rect.width - FIT_PADDING.x * 2) / (bounds.maxX - bounds.minX),
-      Math.max(120, rect.height - FIT_PADDING.top - FIT_PADDING.bottom) /
-        (bounds.maxY - bounds.minY),
-    );
-
-  /** Shows every agent when that stays legible, and the orchestrator's own hierarchy when not. */
+  /** Fits the overview when legible, then prioritizes the explicitly expanded branch. */
   const fit = (target: CanvasFrame, glide: boolean) => {
     const viewport = viewportRef.current;
     if (!viewport) return;
     fitted.current = target;
     following.current = true;
-    const rect = viewport.getBoundingClientRect();
-    const bounds = fitScale(target.all, rect) >= OVERVIEW_MIN_ZOOM ? target.all : target.focus;
-    const k = clamp(fitScale(bounds, rect), MIN_ZOOM, 1);
-    const availableHeight = Math.max(120, rect.height - FIT_PADDING.top - FIT_PADDING.bottom);
-    apply(
-      {
-        k,
-        x: rect.width / 2 - ((bounds.minX + bounds.maxX) / 2) * k,
-        y: FIT_PADDING.top + availableHeight / 2 - ((bounds.minY + bounds.maxY) / 2) * k,
-      },
-      glide,
-    );
+    apply(resolveCanvasFit(target, viewport.getBoundingClientRect()), glide);
   };
 
   const zoomAt = (factor: number, clientX?: number, clientY?: number, glide = false) => {
@@ -177,6 +188,7 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
 
   const onWheel = useEffectEvent((event: WheelEvent) => {
     event.preventDefault();
+    if (movingNode.current) return;
     if (event.ctrlKey || event.metaKey) {
       zoomAt(Math.exp(-event.deltaY * 0.0048), event.clientX, event.clientY);
       return;
@@ -285,6 +297,13 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
     if (!active.moved && !cancelled) options.onBackgroundClick();
   };
 
+  const displayedCamera = () => {
+    const world = worldRef.current;
+    if (!world || glideTimer.current === null) return camera.current;
+    const transform = new DOMMatrixReadOnly(getComputedStyle(world).transform);
+    return { x: transform.e, y: transform.f, k: transform.a };
+  };
+
   return {
     viewportRef,
     worldRef,
@@ -292,15 +311,32 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
     gridRef,
     /** Read it with `useCanvasZoomPercent`, or render `CanvasZoomReadout` from CanvasScene. */
     zoom,
+    screenTransform: () => {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      const { x, y, k } = displayedCamera();
+      return { x: x + (rect?.left ?? 0), y: y + (rect?.top ?? 0), k };
+    },
+    beginNodeDrag: () => {
+      if (pointers.current.size > 0) return false;
+      following.current = false;
+      movingNode.current = true;
+      if (glideTimer.current !== null) apply(displayedCamera());
+      return true;
+    },
+    endNodeDrag: () => {
+      movingNode.current = false;
+    },
     /** Fits the scene unless the user has moved the camera since the last fit; `force` fits anyway. */
     frame: (target: CanvasFrame, mode: { readonly force: boolean; readonly glide: boolean }) => {
-      if (mode.force || following.current) fit(target, mode.glide);
+      if (!movingNode.current && (mode.force || following.current)) fit(target, mode.glide);
     },
-    zoomBy: (factor: number) => zoomAt(factor, undefined, undefined, true),
+    zoomBy: (factor: number) => {
+      if (!movingNode.current) zoomAt(factor, undefined, undefined, true);
+    },
     /** Glides a world point to the middle of the free area, zooming in to a legible scale. */
     centerOn: (point: { readonly x: number; readonly y: number }) => {
       const viewport = viewportRef.current;
-      if (!viewport) return;
+      if (!viewport || movingNode.current) return;
       const rect = viewport.getBoundingClientRect();
       const k = clamp(Math.max(camera.current.k, CENTER_MIN_ZOOM), MIN_ZOOM, MAX_ZOOM);
       const availableHeight = Math.max(120, rect.height - FIT_PADDING.top - FIT_PADDING.bottom);
@@ -319,6 +355,7 @@ export function useCanvasCamera(options: { readonly onBackgroundClick: () => voi
       onPointerMove,
       onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => endDrag(event, false),
       onPointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => endDrag(event, true),
+      onLostPointerCapture: (event: ReactPointerEvent<HTMLDivElement>) => endDrag(event, true),
     },
   };
 }

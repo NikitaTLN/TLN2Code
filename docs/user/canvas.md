@@ -39,8 +39,9 @@ You can approve, decline, or stop work from the inspector. Open the thread to an
 
 ## Move around
 
-Drag to pan. Pinch, or hold `mod` and scroll, to zoom. **Fit agents to view** frames the
-orchestrator's agents again, and the canvas keeps them framed until you move it yourself. Switch
-projects from the project name in the header.
+Drag the background to pan, or drag a thread’s icon or title to place it anywhere on the canvas.
+Your placements are saved for that project on this client. Pinch, or hold `mod` and scroll, to zoom.
+**Fit agents to view** frames the orchestrator's agents again, and the canvas keeps them framed until
+you move it yourself. Switch projects from the project name in the header.
 
 The canvas is on web and desktop. Mobile does not have it yet.
