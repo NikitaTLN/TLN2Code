@@ -1,0 +1,345 @@
+/*
+ * Geometry and motion of the orchestration canvas. Positions arrive as custom properties, and
+ * pulses and ripples are elements the signal player adds, so none of this fits in class names.
+ * Every animation here runs once; nothing repaints while agents are idle.
+ */
+[data-canvas-viewport] {
+  --canvas-surface: color-mix(in srgb, var(--background) 93%, var(--contrast-foreground) 7%);
+  --canvas-line: color-mix(in srgb, var(--contrast-foreground) 16%, transparent);
+  --canvas-grid-size: 32px;
+  --canvas-grid-x: 0px;
+  --canvas-grid-y: 0px;
+  --canvas-glide: 460ms cubic-bezier(0.22, 1, 0.36, 1);
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+  background-color: var(--background);
+  background-image:
+    radial-gradient(
+      ellipse 70% 60% at 50% 42%,
+      color-mix(in srgb, var(--info) 9%, transparent),
+      transparent 72%
+    ),
+    radial-gradient(
+      circle at center,
+      color-mix(in srgb, var(--contrast-foreground) 13%, transparent) 1px,
+      transparent 1.4px
+    );
+  background-size:
+    100% 100%,
+    var(--canvas-grid-size) var(--canvas-grid-size);
+  background-position:
+    0 0,
+    var(--canvas-grid-x) var(--canvas-grid-y);
+}
+
+[data-canvas-viewport][data-dragging] {
+  cursor: grabbing;
+}
+
+[data-canvas-viewport][data-gliding] {
+  transition:
+    background-position var(--canvas-glide),
+    background-size var(--canvas-glide);
+}
+
+[data-canvas-world] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+[data-canvas-viewport][data-gliding] [data-canvas-world] {
+  transition: transform var(--canvas-glide);
+}
+
+[data-canvas-tree] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: translate(var(--x), var(--y));
+  transition: transform var(--canvas-glide);
+}
+
+[data-canvas-branch] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: rotate(var(--angle));
+  transition:
+    transform var(--canvas-glide),
+    opacity 320ms ease-out;
+}
+
+[data-canvas-spoke] {
+  position: absolute;
+  top: -0.5px;
+  left: 0;
+  width: var(--radius);
+  height: 1px;
+  color: var(--canvas-line);
+  background: linear-gradient(to right, transparent 26px, currentColor 64px);
+  transition:
+    width var(--canvas-glide),
+    color 400ms ease-out;
+}
+
+/* Points from the delegating agent toward the one it drives. */
+[data-canvas-spoke]::after {
+  position: absolute;
+  top: 50%;
+  left: 54%;
+  width: 5px;
+  height: 5px;
+  border-top: 1px solid currentColor;
+  border-right: 1px solid currentColor;
+  content: "";
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+[data-canvas-branch][data-live="true"] > [data-canvas-spoke] {
+  color: color-mix(in srgb, var(--info) 62%, transparent);
+}
+
+[data-canvas-branch][data-attention="true"] > [data-canvas-spoke] {
+  color: color-mix(in srgb, var(--warning) 62%, transparent);
+}
+
+[data-canvas-anchor] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: translateX(var(--radius)) rotate(calc(var(--angle) * -1)) scale(1);
+  transition: transform var(--canvas-glide);
+}
+
+/* A hierarchy grows out of its parent, but only after the first paint: loading is not an event. */
+[data-canvas-world][data-live="true"] [data-canvas-branch] {
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+[data-canvas-world][data-live="true"] [data-canvas-anchor] {
+  @starting-style {
+    transform: translateX(0px) rotate(calc(var(--angle) * -1)) scale(0.4);
+  }
+}
+
+[data-canvas-world][data-live="true"] [data-canvas-spoke] {
+  @starting-style {
+    width: 0px;
+  }
+}
+
+[data-canvas-node] {
+  --state: var(--contrast-muted-foreground);
+  --size: 46px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+[data-canvas-node][data-kind="orchestrator"] {
+  --size: 58px;
+}
+
+[data-canvas-node][data-kind="delegate"],
+[data-canvas-node][data-kind="remote"],
+[data-canvas-node][data-kind="workflow"] {
+  --size: 50px;
+}
+
+[data-canvas-node][data-focus="true"] {
+  --size: 80px;
+}
+
+[data-canvas-node][data-state="working"],
+[data-canvas-node][data-state="connecting"] {
+  --state: var(--info);
+}
+
+[data-canvas-node][data-state="approval"],
+[data-canvas-node][data-state="input"] {
+  --state: var(--warning);
+}
+
+[data-canvas-node][data-state="failed"] {
+  --state: var(--error);
+}
+
+[data-canvas-node][data-state="done"] {
+  --state: var(--success);
+}
+
+[data-canvas-glyph] {
+  position: absolute;
+  top: calc(var(--size) / -2);
+  left: calc(var(--size) / -2);
+  width: var(--size);
+  height: var(--size);
+  border: 1px solid color-mix(in srgb, var(--state) 46%, transparent);
+  border-radius: 9999px;
+  background: var(--canvas-surface);
+  box-shadow: 0 6px 18px -10px rgb(0 0 0 / 55%);
+  cursor: pointer;
+  transition:
+    border-color 400ms ease-out,
+    box-shadow 400ms ease-out,
+    top var(--canvas-glide),
+    left var(--canvas-glide),
+    width var(--canvas-glide),
+    height var(--canvas-glide);
+}
+
+[data-canvas-node]:is(
+    [data-state="working"],
+    [data-state="connecting"],
+    [data-state="approval"],
+    [data-state="input"],
+    [data-state="failed"]
+  )
+  [data-canvas-glyph] {
+  border-color: color-mix(in srgb, var(--state) 86%, transparent);
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--state) 12%, transparent),
+    0 0 26px -2px color-mix(in srgb, var(--state) 42%, transparent);
+}
+
+[data-canvas-node][data-state="connecting"] [data-canvas-glyph] {
+  border-style: dashed;
+}
+
+[data-canvas-glyph]:focus-visible,
+[data-canvas-node][data-selected="true"] [data-canvas-glyph] {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px var(--contrast-foreground),
+    0 0 0 4px color-mix(in srgb, var(--state) 14%, transparent),
+    0 0 26px -2px color-mix(in srgb, var(--state) 38%, transparent);
+}
+
+/* The orchestrator carries a second, quieter ring so the hub reads at any zoom. */
+[data-canvas-node][data-kind="orchestrator"] [data-canvas-glyph]::before {
+  position: absolute;
+  inset: -9px;
+  border: 1px solid color-mix(in srgb, var(--contrast-foreground) 12%, transparent);
+  border-radius: 9999px;
+  content: "";
+  pointer-events: none;
+}
+
+[data-canvas-node][data-focus="true"] [data-canvas-glyph]::before {
+  inset: -13px;
+  border-color: color-mix(in srgb, var(--state) 30%, transparent);
+}
+
+[data-canvas-voice-halo] {
+  position: absolute;
+  inset: -13px;
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle,
+    transparent 56%,
+    color-mix(in srgb, var(--info) 34%, transparent) 72%,
+    transparent 78%
+  );
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(calc(1.05 + var(--canvas-voice-level, 0) * 0.55));
+  transition:
+    opacity 240ms ease-out,
+    transform 110ms linear;
+}
+
+[data-canvas-viewport][data-voice="recording"] [data-canvas-voice-halo] {
+  opacity: 1;
+}
+
+[data-canvas-label] {
+  position: absolute;
+  top: calc(var(--size) / 2 + 9px);
+  left: -78px;
+  width: 156px;
+  pointer-events: none;
+  transition: top var(--canvas-glide);
+}
+
+[data-canvas-label][data-above="true"] {
+  top: auto;
+  bottom: calc(var(--size) / 2 + 18px);
+}
+
+[data-canvas-label] > * {
+  background: color-mix(in srgb, var(--background) 82%, transparent);
+}
+
+[data-canvas-fold] {
+  position: absolute;
+  top: calc(var(--size) / 2 - 12px);
+  left: calc(var(--size) / 2 - 10px);
+}
+
+[data-canvas-ripple] {
+  position: absolute;
+  inset: -1px;
+  border: 1.5px solid var(--signal, var(--state));
+  border-radius: 9999px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-canvas-pulse] {
+  --signal: var(--info);
+  position: absolute;
+  top: -1.5px;
+  left: -38px;
+  width: 38px;
+  height: 3px;
+  border-radius: 9999px;
+  background: linear-gradient(to right, transparent, var(--signal));
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-canvas-pulse]::after {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--signal);
+  box-shadow: 0 0 12px 3px color-mix(in srgb, var(--signal) 62%, transparent);
+  content: "";
+}
+
+[data-canvas-pulse="return"],
+[data-canvas-ripple="return"] {
+  --signal: var(--success);
+}
+
+[data-canvas-pulse="failed"],
+[data-canvas-ripple="failed"] {
+  --signal: var(--error);
+}
+
+[data-canvas-ripple="attention"] {
+  --signal: var(--warning);
+}
+
+[data-canvas-ripple="delegate"],
+[data-canvas-ripple="command"] {
+  --signal: var(--info);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-canvas-viewport],
+  [data-canvas-viewport] * {
+    transition-duration: 0ms !important;
+  }
+}

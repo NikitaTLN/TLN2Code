@@ -292,6 +292,7 @@ installation, update checks, and shutdown limits keep their existing behavior.
 ## Next steps
 
 - [Working with threads](./thread-sidebar.md): start tasks and organize parallel work.
+- [Canvas](./canvas.md): watch a project's agents delegate and report back, live.
 - [Permission modes](./permission-modes.md): choose when agents ask before acting.
 - [Remote access](./remote-access.md): connect from another device.
 - [Running in the background](./background-service.md): keep a host available.

@@ -1,7 +1,7 @@
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { Navigate, createFileRoute, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
@@ -31,7 +31,13 @@ function ChatIndexRouteView() {
     if (environments.length === 0) return <HostedEmptyState />;
   }
 
-  return <IndexDraftLanding />;
+  return <IndexLanding />;
+}
+
+/** The canvas is home once a project exists; before that the page explains how to add one. */
+function IndexLanding() {
+  const hasProject = useProjects().some((project) => project.archivedAt == null);
+  return hasProject ? <Navigate to="/canvas" replace /> : <IndexDraftLanding />;
 }
 
 function IndexDraftLanding() {

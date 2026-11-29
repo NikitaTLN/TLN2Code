@@ -83,6 +83,7 @@ import {
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
+  WaypointsIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
@@ -1746,6 +1747,17 @@ function OpenCommandPaletteDialog(props: {
             ? paletteRouteTarget.threadRef.environmentId
             : null),
       );
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:canvas",
+    searchTerms: ["canvas", "agents", "orchestrator", "graph", "subagents", "live", "network"],
+    title: gt("Open canvas"),
+    icon: <WaypointsIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/canvas" });
     },
   });
 
