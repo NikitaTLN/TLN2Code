@@ -61,7 +61,7 @@ function spokeOf(root: HTMLElement, childKey: string): Spoke | null {
 }
 
 /** Grows a new branch out of its parent, spoke first and then the node. Returns the spoke's time. */
-function grow({ branch, length, angle }: Spoke): number {
+function grow({ branch, length }: Spoke): number {
   const spoke = branch.querySelector<HTMLElement>(":scope > [data-canvas-spoke]");
   const anchor = branch.querySelector<HTMLElement>(":scope > [data-canvas-anchor]");
   const spokeMs = Math.min(560, Math.max(280, 200 + length * 1.1));
@@ -69,11 +69,10 @@ function grow({ branch, length, angle }: Spoke): number {
     duration: spokeMs,
     easing: "cubic-bezier(0.33, 0, 0.2, 1)",
   });
-  const place = `translateX(${length}px) rotate(${-angle}deg)`;
   anchor?.animate(
     [
-      { transform: `${place} scale(0.35)`, opacity: 0 },
-      { transform: `${place} scale(1)`, opacity: 1 },
+      { scale: 0.35, opacity: 0 },
+      { scale: 1, opacity: 1 },
     ],
     { duration: 420, delay: spokeMs * 0.75, easing: EASE_OUT, fill: "backwards" },
   );
